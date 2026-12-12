@@ -118,6 +118,7 @@ export default function SecureChat({ user } = {}) {
   const idFallbackRef = useRef(false);
   const peerRef = useRef(null);
   const connRef = useRef(null);
+  const pendingConnRef = useRef(null);
   const identityRef = useRef(null);
   const sessionRef = useRef({});
   const trustedRef = useRef(loadTrustedStore());
@@ -708,6 +709,14 @@ export default function SecureChat({ user } = {}) {
                 }
                 initPeer(configToUse, `${base}-${suffix}`);
               }
+            } else if (err?.type === "peer-unavailable") {
+              // PeerJS reports an unknown/offline target on the Peer object,
+              // not on the DataConnection, so connect() never hears about it.
+              if (statusRef.current === "connecting") {
+                setStatus("disconnected");
+                statusRef.current = "disconnected";
+                alert("❌ That Secure ID is not online. Ask your friend to open PrivateLink and check the ID they shared.");
+              }
             } else if (!myIdRef.current && configToUse) {
               console.warn("Retrying PeerJS initialization with default options...");
               initPeer(undefined);
@@ -752,24 +761,65 @@ export default function SecureChat({ user } = {}) {
 
 
   /* ===== INITIATE OUTBOUND CONNECTION ===== */
-  function connect() {
-    if (!peerId) return;
+  function connect(targetId) {
+    // Callers like the Allies list pass the ID directly because the peerId
+    // state set just before this call has not updated yet (stale closure).
+    const target = (typeof targetId === "string" ? targetId : peerId || "").trim();
+    if (!target) return;
 
-    if (peerId === myIdRef.current) {
+    if (target === myIdRef.current) {
       alert("❌ You cannot connect to your own Secure ID.");
       return;
     }
 
+    const peer = peerRef.current;
+    if (!peer || peer.destroyed || !myIdRef.current) {
+      alert("⏳ Your Secure ID is still initializing. Try again in a moment.");
+      return;
+    }
+    if (peer.disconnected) {
+      // Lost the signaling server (sleep, network change): re-register first.
+      try {
+        peer.reconnect();
+      } catch (err) {
+        console.warn("Peer reconnect failed:", err);
+      }
+    }
+
+    setPeerId(target);
     setStatus("connecting");
     statusRef.current = "connecting";
 
-    const conn = peerRef.current.connect(peerId);
-    conn.on("open", () => setupConn(conn, true));
+    const conn = peer.connect(target, { reliable: true });
+    pendingConnRef.current = conn;
+
+    const failConnect = (message) => {
+      clearTimeout(connectTimeout);
+      if (connRef.current === conn || pendingConnRef.current !== conn) return;
+      pendingConnRef.current = null;
+      try {
+        conn.close();
+      } catch {
+        // ignore
+      }
+      if (statusRef.current === "connecting") {
+        setStatus("disconnected");
+        statusRef.current = "disconnected";
+        alert(message);
+      }
+    };
+    const connectTimeout = setTimeout(
+      () => failConnect("❌ Connection timed out. Make sure your friend has PrivateLink open and the ID is correct."),
+      20000
+    );
+
+    conn.on("open", () => {
+      clearTimeout(connectTimeout);
+      setupConn(conn, true);
+    });
     conn.on("error", (err) => {
       console.error("Peer connect error:", err);
-      setStatus("disconnected");
-      statusRef.current = "disconnected";
-      alert("❌ Failed to connect to peer");
+      failConnect("❌ Failed to connect to peer");
     });
   }
 
