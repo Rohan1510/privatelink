@@ -74,6 +74,13 @@ function normalizeBufferSource(val) {
   return val;
 }
 
+function releaseIncomingFile(transfer) {
+  if (!transfer) return;
+  clearTimeout(transfer.connectTimeout);
+  transfer.chunks = [];
+  transfer.writable?.abort().catch((err) => console.warn("Could not abort file save:", err));
+}
+
 async function fingerprint(pubKeyRaw) {
   const hash = await crypto.subtle.digest("SHA-256", pubKeyRaw);
   const hashArray = Array.from(new Uint8Array(hash));
@@ -137,6 +144,20 @@ export default function SecureChat({ user, onRename } = {}) {
     )));
   }, []);
 
+  const stopFileTransfer = useCallback((transferId, patch) => {
+    const incoming = incomingFilesRef.current.get(transferId);
+    const outgoing = outgoingFilesRef.current.delete(transferId);
+    if (!incoming && !outgoing) return false;
+
+    incomingFilesRef.current.delete(transferId);
+    releaseIncomingFile(incoming);
+    const fileConn = fileConnectionsRef.current.get(transferId);
+    fileConnectionsRef.current.delete(transferId);
+    fileConn?.close();
+    updateTransfer(transferId, patch);
+    return true;
+  }, [updateTransfer]);
+
   // Sync myId state to ref for stale-closure safety
   useEffect(() => {
     myIdRef.current = myId;
@@ -176,14 +197,11 @@ export default function SecureChat({ user, onRename } = {}) {
     sessionRef.current = {};
     queuedPacketsRef.current = [];
     failedDecryptionsRef.current = 0;
+    outgoingFilesRef.current.clear();
+    incomingFilesRef.current.forEach(releaseIncomingFile);
+    incomingFilesRef.current.clear();
     for (const fileConn of fileConnectionsRef.current.values()) fileConn.close();
     fileConnectionsRef.current.clear();
-    outgoingFilesRef.current.clear();
-    incomingFilesRef.current.forEach((transfer) => {
-      transfer.writable?.abort?.();
-      if (transfer.chunks) transfer.chunks = [];
-    });
-    incomingFilesRef.current.clear();
     setFileTransfers([]);
 
     setMessages([]);
@@ -239,45 +257,65 @@ export default function SecureChat({ user, onRename } = {}) {
 
   /* ===== PROCESS INBOUND RATCHET PACKET ===== */
   async function sendSecureEnvelope(envelope) {
-    if (statusRef.current !== "secure" || !sessionRef.current.ratchet || !connRef.current?.open) {
+    const session = sessionRef.current;
+    const conn = connRef.current;
+    if (statusRef.current !== "secure" || !session.ratchet || !conn?.open) {
       throw new Error("Secure connection is not available");
     }
-    const pkt = await sessionRef.current.ratchet.encrypt(JSON.stringify(envelope));
-    connRef.current.send(pkt);
-    setRatchetEpoch(sessionRef.current.ratchet.ratchetCount);
+    const assertConnected = () => {
+      if (sessionRef.current !== session || connRef.current !== conn || !conn.open) {
+        throw new Error("Secure connection is not available");
+      }
+    };
+    // File offers, acceptances, and cancellations share the chat packet order.
+    const sendPacket = (session.packetQueue ?? Promise.resolve()).then(async () => {
+      assertConnected();
+      const pkt = await session.ratchet.encrypt(JSON.stringify(envelope));
+      assertConnected();
+      conn.send(pkt);
+      setRatchetEpoch(session.ratchet.ratchetCount);
+    });
+    session.packetQueue = sendPacket.catch(() => {});
+    await sendPacket;
   }
 
-  const startOutboundFileTransfer = useCallback(async (transferId) => {
+  const startOutboundFileTransfer = useCallback((transferId) => {
     const transfer = outgoingFilesRef.current.get(transferId);
     if (!transfer || transfer.started || !peerRef.current || !connRef.current || !connRef.current.peer) return;
     transfer.started = true;
     updateTransfer(transferId, { status: "connecting" });
 
-    const fileConn = peerRef.current.connect(connRef.current.peer, {
-      label: `file:${transferId}`,
-      reliable: true,
-      serialization: "binary",
-    });
+    let fileConn;
+    try {
+      fileConn = peerRef.current.connect(connRef.current.peer, {
+        label: `file:${transferId}`,
+        reliable: true,
+        serialization: "binary",
+      });
+    } catch (err) {
+      console.error("File connection failed:", err);
+    }
+    const fail = (error) => stopFileTransfer(transferId, { status: "failed", error });
+    if (!fileConn) {
+      fail("File connection failed");
+      return;
+    }
     fileConnectionsRef.current.set(transferId, fileConn);
 
     const connectTimeout = setTimeout(() => {
-      if (fileConn && !fileConn.open) {
-        console.warn("File connection timed out for transfer:", transferId);
-        fileConn.close();
-        fileConnectionsRef.current.delete(transferId);
-        updateTransfer(transferId, { status: "failed", error: "Connection timed out" });
-      }
+      if (!fileConn.open) fail("Connection timed out");
     }, 30000);
 
     fileConn.on("error", (err) => {
       clearTimeout(connectTimeout);
       console.error("File connection error:", err);
-      updateTransfer(transferId, { status: "failed", error: "File connection failed" });
+      fail("File connection failed");
     });
 
     fileConn.on("close", () => {
       clearTimeout(connectTimeout);
       fileConnectionsRef.current.delete(transferId);
+      fail("Transfer interrupted");
     });
 
     fileConn.on("open", async () => {
@@ -291,31 +329,45 @@ export default function SecureChat({ user, onRename } = {}) {
           const start = index * FILE_CHUNK_SIZE;
           const plaintext = await transfer.file.slice(start, Math.min(start + FILE_CHUNK_SIZE, transfer.file.size)).arrayBuffer();
           const { iv, ciphertext } = await encryptFileChunk(transfer.key, plaintext, fileAAD(transferId, index, transfer.totalChunks));
+          if (outgoingFilesRef.current.get(transferId) !== transfer) return;
           fileConn.send({ type: "file_chunk", transferId, index, iv, ciphertext });
+          if (!fileConn.open) return;
           updateTransfer(transferId, { progress: Math.round(((index + 1) / transfer.totalChunks) * 100) });
         }
         await waitForWritableBuffer(fileConn.dataChannel);
+        if (outgoingFilesRef.current.get(transferId) !== transfer) return;
         fileConn.send({ type: "file_end", transferId });
+        if (!fileConn.open) return;
+        outgoingFilesRef.current.delete(transferId);
         updateTransfer(transferId, { status: "sent", progress: 100 });
       } catch (err) {
         console.error("File transfer failed:", err);
-        updateTransfer(transferId, { status: "failed", error: "Transfer interrupted" });
+        fail("Transfer interrupted");
       }
     });
-  }, [updateTransfer]);
+  }, [stopFileTransfer, updateTransfer]);
 
-  const handleFileConnection = useCallback(async (fileConn) => {
+  const handleFileConnection = useCallback((fileConn) => {
     const transferId = fileConn.label.slice("file:".length);
     const transfer = incomingFilesRef.current.get(transferId);
-    if (!transfer) {
+    if (!transfer?.accepted || fileConn.peer !== connRef.current?.peer || fileConnectionsRef.current.has(transferId)) {
       fileConn.close();
       return;
     }
     fileConnectionsRef.current.set(transferId, fileConn);
-    fileConn.on("close", () => fileConnectionsRef.current.delete(transferId));
-    fileConn.on("error", () => updateTransfer(transferId, { status: "failed", error: "File connection failed" }));
+    fileConn.on("open", () => clearTimeout(transfer.connectTimeout));
+    const isActive = () => incomingFilesRef.current.get(transferId) === transfer;
+    const fail = (error) => {
+      if (isActive()) stopFileTransfer(transferId, { status: "failed", error });
+    };
+    fileConn.on("close", () => {
+      // Process packets already queued before deciding whether the file is incomplete.
+      void transfer.writeQueue.then(() => fail("Transfer interrupted"));
+    });
+    fileConn.on("error", () => fail("File connection failed"));
     fileConn.on("data", (packet) => {
       transfer.writeQueue = transfer.writeQueue.then(async () => {
+        if (!isActive()) return;
         if (!packet || typeof packet !== "object" || packet.transferId !== transferId) throw new Error("Invalid file packet");
         if (packet.type === "file_auth") {
           if (packet.token !== transfer.token) throw new Error("File authentication failed");
@@ -342,6 +394,7 @@ export default function SecureChat({ user, onRename } = {}) {
             normalizeBufferSource(packet.ciphertext),
             fileAAD(transferId, packet.index, transfer.totalChunks)
           );
+          if (!isActive()) return;
           if (transfer.receivedBytes + plaintext.byteLength > transfer.size) throw new Error("File size limit exceeded");
           
           if (transfer.writable) {
@@ -351,6 +404,7 @@ export default function SecureChat({ user, onRename } = {}) {
             transfer.chunks.push(plaintext);
           }
 
+          if (!isActive()) return;
           transfer.nextIndex++;
           transfer.receivedBytes += plaintext.byteLength;
           updateTransfer(transferId, { progress: Math.round((transfer.nextIndex / transfer.totalChunks) * 100) });
@@ -359,36 +413,35 @@ export default function SecureChat({ user, onRename } = {}) {
         if (packet.type === "file_end") {
           if (transfer.nextIndex !== transfer.totalChunks || transfer.receivedBytes !== transfer.size) throw new Error("Incomplete file transfer");
           
-          let downloadUrl = null;
           if (transfer.writable) {
             await transfer.writable.close();
+            if (!isActive()) return;
           } else if (transfer.chunks) {
             const blob = new Blob(transfer.chunks, { type: transfer.type || "application/octet-stream" });
-            downloadUrl = URL.createObjectURL(blob);
+            const downloadUrl = URL.createObjectURL(blob);
             const a = document.createElement("a");
             a.href = downloadUrl;
             a.download = transfer.name || "download";
             document.body.appendChild(a);
             a.click();
             document.body.removeChild(a);
+            setTimeout(() => URL.revokeObjectURL(downloadUrl), 60_000);
             transfer.chunks = [];
           }
 
           incomingFilesRef.current.delete(transferId);
-          updateTransfer(transferId, { status: "received", progress: 100, downloadUrl });
+          fileConnectionsRef.current.delete(transferId);
+          fileConn.close();
+          updateTransfer(transferId, { status: "received", progress: 100 });
         }
-      }).catch(async (err) => {
+      }).catch((err) => {
         console.error("Rejected file packet:", err);
-        await transfer.writable?.abort?.();
-        if (transfer.chunks) transfer.chunks = [];
-        incomingFilesRef.current.delete(transferId);
-        fileConn.close();
-        updateTransfer(transferId, { status: "failed", error: "Integrity check failed" });
+        fail("Could not receive file");
       });
     });
-  }, [updateTransfer]);
+  }, [stopFileTransfer, updateTransfer]);
 
-  const handleInboundEnvelope = useCallback(async (envelope) => {
+  const handleInboundEnvelope = useCallback((envelope) => {
     if (envelope?.kind === "chat" && typeof envelope.text === "string" && envelope.text.length <= MAX_MESSAGE_LENGTH) {
       setMessages((m) => [...m, { from: "peer", text: envelope.text }]);
       return;
@@ -401,6 +454,7 @@ export default function SecureChat({ user, onRename } = {}) {
         typeof envelope.key !== "string" || typeof envelope.token !== "string"
       ) return;
       if (envelope.totalChunks !== Math.ceil(envelope.size / FILE_CHUNK_SIZE)) return;
+      if (incomingFilesRef.current.has(envelope.transferId) || outgoingFilesRef.current.has(envelope.transferId)) return;
       let key;
       try {
         key = b64ToBytes(envelope.key);
@@ -424,29 +478,40 @@ export default function SecureChat({ user, onRename } = {}) {
       return;
     }
     if (envelope?.kind === "file_accept" && typeof envelope.transferId === "string") {
-      await startOutboundFileTransfer(envelope.transferId);
+      startOutboundFileTransfer(envelope.transferId);
     }
-  }, [startOutboundFileTransfer]);
+    if (envelope?.kind === "file_cancel" && typeof envelope.transferId === "string") {
+      stopFileTransfer(envelope.transferId, { status: "cancelled", error: undefined });
+    }
+  }, [startOutboundFileTransfer, stopFileTransfer]);
 
-  const processInboundRatchetPacket = useCallback(async (pkt) => {
-    try {
-      const text = await sessionRef.current.ratchet.decrypt(pkt);
-      if (typeof text === "string" && text.length <= MAX_MESSAGE_LENGTH * 2) {
-        setRatchetEpoch(sessionRef.current.ratchet.ratchetCount);
-        try {
-          await handleInboundEnvelope(JSON.parse(text));
-        } catch {
-          // Backward-compatible rendering for messages created before typed envelopes.
-          setMessages((m) => [...m, { from: "peer", text }]);
+  const processInboundRatchetPacket = useCallback((pkt) => {
+    const session = sessionRef.current;
+    const readPacket = (session.packetQueue ?? Promise.resolve()).then(async () => {
+      if (sessionRef.current !== session) return;
+      try {
+        const text = await session.ratchet.decrypt(pkt);
+        if (sessionRef.current !== session) return;
+        if (typeof text === "string" && text.length <= MAX_MESSAGE_LENGTH * 2) {
+          setRatchetEpoch(session.ratchet.ratchetCount);
+          try {
+            handleInboundEnvelope(JSON.parse(text));
+          } catch {
+            // Backward-compatible rendering for messages created before typed envelopes.
+            setMessages((m) => [...m, { from: "peer", text }]);
+          }
+        }
+      } catch (err) {
+        if (sessionRef.current !== session) return;
+        console.error("Failed to decrypt ratchet message:", err);
+        failedDecryptionsRef.current++;
+        if (failedDecryptionsRef.current > 10) {
+          cleanupAndReset(connRef.current, "Too many decryption failures");
         }
       }
-    } catch (err) {
-      console.error("Failed to decrypt ratchet message:", err);
-      failedDecryptionsRef.current++;
-      if (failedDecryptionsRef.current > 10) {
-        cleanupAndReset(connRef.current, "Too many decryption failures");
-      }
-    }
+    });
+    session.packetQueue = readPacket;
+    return readPacket;
   }, [cleanupAndReset, handleInboundEnvelope]);
 
   /* ===== CONNECTION & HANDSHAKE MANAGEMENT ===== */
@@ -593,9 +658,7 @@ export default function SecureChat({ user, onRename } = {}) {
           // Immediately process any queued inbound packets
           const queued = [...queuedPacketsRef.current];
           queuedPacketsRef.current = [];
-          for (const p of queued) {
-            await processInboundRatchetPacket(p);
-          }
+          await Promise.all(queued.map(processInboundRatchetPacket));
         } else if (matchedFriend && matchedFriend.fingerprint !== theirFP) {
           // MITM / Impersonation alert: Fingerprint mismatch for pinned friend!
           console.warn("[SecureChat] Fingerprint mismatch for pinned friend:", matchedFriend);
@@ -838,9 +901,7 @@ export default function SecureChat({ user, onRename } = {}) {
     // Process queued inbound packets after user explicit verification
     const queued = [...queuedPacketsRef.current];
     queuedPacketsRef.current = [];
-    for (const pkt of queued) {
-      await processInboundRatchetPacket(pkt);
-    }
+    await Promise.all(queued.map(processInboundRatchetPacket));
   }
 
   async function selectFile(file) {
@@ -864,14 +925,17 @@ export default function SecureChat({ user, onRename } = {}) {
       });
     } catch (err) {
       console.error("Failed to send file offer:", err);
-      outgoingFilesRef.current.delete(transferId);
-      updateTransfer(transferId, { status: "failed", error: "Could not send file offer" });
+      stopFileTransfer(transferId, { status: "failed", error: "Could not send file offer" });
     }
   }
 
   async function acceptFile(transferId) {
     const transfer = incomingFilesRef.current.get(transferId);
-    if (!transfer) return;
+    if (!transfer || transfer.choosingDestination || transfer.accepted) return;
+
+    transfer.choosingDestination = true;
+    updateTransfer(transferId, { status: "choosing destination" });
+    let writable = null;
 
     if (typeof window.showSaveFilePicker === "function") {
       try {
@@ -884,40 +948,47 @@ export default function SecureChat({ user, onRename } = {}) {
             accept: { [mimeType]: [`.${ext}`] }
           }],
         });
-        transfer.writable = await handle.createWritable();
+        if (incomingFilesRef.current.get(transferId) !== transfer) return;
+        writable = await handle.createWritable();
       } catch (err) {
         if (err?.name === "AbortError") {
-          // User deliberately cancelled the file picker dialog
+          if (incomingFilesRef.current.get(transferId) === transfer) {
+            transfer.choosingDestination = false;
+            updateTransfer(transferId, { status: "offered" });
+          }
           return;
         }
         console.warn("showSaveFilePicker error, falling back to in-memory download:", err);
-        transfer.writable = null;
-        transfer.chunks = [];
       }
-    } else {
-      // Browser does not support showSaveFilePicker (Firefox, Safari, mobile, HTTP)
-      transfer.writable = null;
-      transfer.chunks = [];
     }
 
+    if (incomingFilesRef.current.get(transferId) !== transfer) {
+      releaseIncomingFile({ writable });
+      return;
+    }
+    transfer.choosingDestination = false;
+    transfer.writable = writable;
+    transfer.chunks = [];
+    transfer.accepted = true;
+    transfer.connectTimeout = setTimeout(() => {
+      stopFileTransfer(transferId, { status: "failed", error: "Connection timed out" });
+    }, 30_000);
     updateTransfer(transferId, { status: "accepted" });
     try {
       await sendSecureEnvelope({ kind: "file_accept", transferId });
     } catch (err) {
       console.error("Failed to send file acceptance:", err);
-      updateTransfer(transferId, { status: "failed", error: "Could not send acceptance" });
+      stopFileTransfer(transferId, { status: "failed", error: "Could not send acceptance" });
     }
   }
 
   async function cancelFile(transferId) {
-    fileConnectionsRef.current.get(transferId)?.close();
-    fileConnectionsRef.current.delete(transferId);
-    outgoingFilesRef.current.delete(transferId);
-    const incoming = incomingFilesRef.current.get(transferId);
-    await incoming?.writable?.abort?.();
-    if (incoming?.chunks) incoming.chunks = [];
-    incomingFilesRef.current.delete(transferId);
-    updateTransfer(transferId, { status: "cancelled" });
+    if (!stopFileTransfer(transferId, { status: "cancelled" })) return;
+    try {
+      await sendSecureEnvelope({ kind: "file_cancel", transferId });
+    } catch (err) {
+      console.warn("Could not notify peer of file cancellation:", err);
+    }
   }
 
   /* ===== SEND ENCRYPTED MESSAGE ===== */

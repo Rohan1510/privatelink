@@ -490,6 +490,16 @@ function WelcomePane({ status, peerId, friends = [], myInvite }) {
 /* ─────────────────────────────────────────────
    RIGHT PANE: CHAT
 ───────────────────────────────────────────── */
+const activeFileStatuses = new Set([
+  "waiting for acceptance",
+  "offered",
+  "choosing destination",
+  "accepted",
+  "connecting",
+  "sending",
+  "receiving",
+]);
+
 function ChatScreen({
   peerId,
   status,
@@ -643,18 +653,19 @@ function ChatScreen({
                     </span>
                   </div>
                   <div className="flex items-center gap-2">
-                    {ft.status === "offered" && ft.direction === "in" && (
-                      <button className="btn-accent btn-sm" onClick={() => acceptFile(ft.transferId)}>
+                    {ft.status === "offered" && ft.direction === "incoming" && (
+                      <button type="button" className="btn-accent btn-sm" onClick={() => acceptFile(ft.transferId)}>
                         Save
                       </button>
                     )}
-                    {(ft.status === "transferring" || ft.status === "offered") && (
-                      <button className="btn-ghost btn-sm" onClick={() => cancelFile(ft.transferId)}>
+                    {activeFileStatuses.has(ft.status) && (
+                      <button type="button" className="btn-ghost btn-sm" onClick={() => cancelFile(ft.transferId)}>
                         Cancel
                       </button>
                     )}
                   </div>
                 </div>
+                {ft.error && <div className="error-alert" role="alert">{ft.error}</div>}
                 <div className="w-full h-1.5 rounded-full overflow-hidden" style={{ background: "var(--canvas-deep)" }}>
                   <div
                     className="h-full rounded-full transition-all duration-300"
