@@ -100,7 +100,7 @@ function handshakePayload(pkt) {
 /* === MAIN COMPONENT ====================================================== */
 /* ========================================================================= */
 
-export default function SecureChat({ user } = {}) {
+export default function SecureChat({ user, onRename } = {}) {
   const [myId, setMyId] = useState("");
   const [peerId, setPeerId] = useState("");
   const [messages, setMessages] = useState([]);
@@ -1003,6 +1003,7 @@ export default function SecureChat({ user } = {}) {
       acceptFile={acceptFile}
       cancelFile={cancelFile}
       user={user}
+      onRename={onRename}
       peerNotice={peerNotice}
       friends={friends}
       onAddFriend={handleAddFriend}
