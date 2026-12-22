@@ -15,7 +15,7 @@ PrivateLink is a browser-based research and portfolio project exploring real-tim
 | --- | --- |
 | One-to-one chat | Real-time WebRTC data channels using PeerJS |
 | Session encryption | Ephemeral P-256 ECDH key exchange and AES-GCM authenticated encryption |
-| Peer identity | P-256 ECDSA-signed handshakes, displayed public-key fingerprints and locally pinned trust |
+| Peer identity | P-256 ECDSA-signed handshakes, independent fingerprint confirmation, and locally verified pins |
 | Message ratcheting | Experimental Double Ratchet–style engine using HKDF-SHA-256 and HMAC-SHA-256 |
 | Replay and tampering checks | Handshake nonce/timestamp checks, authenticated message headers and bounded per-gap skipped-key derivation |
 | Contacts | Persistent browser-local identities, editable display name, saved contacts and shareable invite links |
@@ -42,7 +42,7 @@ flowchart LR
 
 1. Each browser creates or loads its local identity key pair.
 2. PeerJS establishes a connection between the two peers.
-3. The peers exchange signed ephemeral session keys, check handshake freshness and compare identity fingerprints.
+3. The peers exchange signed ephemeral session keys and check handshake freshness. A new or changed key must match a fingerprint obtained independently before the session unlocks. Previously verified pins can authenticate reconnects.
 4. ECDH and key derivation initialize the experimental ratchet. The app encrypts each message with AES-GCM, authenticating its header along with the ciphertext.
 5. Chat messages and file-control messages pass through a shared session packet queue to serialize ratchet operations. Accepted files transfer over a separate channel in encrypted 16 KiB chunks, with integrity checks and a stream-to-disk option where the browser supports it.
 6. On disconnect, the app clears active session state and the displayed conversation.
@@ -72,7 +72,7 @@ Open the development URL shown by Vite in two separate browser profiles. For tes
 
 1. Copy the connection ID or share an invite.
 2. Connect to the other peer.
-3. Compare the identity fingerprints through a separate, already trusted channel before accepting trust. A new or changed fingerprint must not be assumed to belong to the intended contact.
+3. Each peer copies their own displayed fingerprint and shares it in person or through a separate, already trusted channel. Paste the complete fingerprint received from your contact into the verification field. Chat stays locked if it does not match. The presented remote fingerprint is hidden until verified. Existing pins from older versions require one-time re-verification.
 4. Exchange test messages or explicitly accept a non-sensitive file.
 
 Invites are encoded contact cards, not encrypted secrets or identity proofs. Avoid sharing them publicly if they contain information you want to keep private.
@@ -101,7 +101,7 @@ npm run lint
 npm audit --omit=dev
 ```
 
-At commit `d4c74f7` (December 20, 2026), all 41 existing unit tests passed when checked on December 22. The GitHub Actions workflow runs tests on supported Node.js versions and checks the build and runtime dependencies. Lint is currently non-blocking in CI. A passing test suite or dependency audit does not establish cryptographic security.
+The December 22 baseline passed all 41 unit tests. The peer-verification update passed 47 tests, including trust-store and chat-screen locking regressions. The GitHub Actions workflow runs tests on supported Node.js versions and checks the build and runtime dependencies. Lint is currently non-blocking in CI. A passing test suite or dependency audit does not establish cryptographic security.
 
 ## Security posture and release roadmap
 
@@ -109,7 +109,7 @@ The application implements security mechanisms rather than making an audited sec
 
 | Area | Status / next step |
 | --- | --- |
-| Peer authentication | Require explicit, independent verification and a safe key-change flow before trusting a contact; add blocking and contact authorization. |
+| Peer authentication | Independent fingerprint entry and explicit changed-key re-verification now gate chat. Invites do not confer trust. Contact blocking and signaling authorization remain separate release gates. |
 | Encryption and session integrity | Independently review or replace the custom protocol. A shared packet queue now serializes routine encryption/decryption operations; test handshake, reconnect, concurrent traffic and failure paths before claiming protocol security. Forward secrecy is a design goal, not a validated guarantee. |
 | Network and metadata privacy | Enforce relay-only mode without fallback, use runtime TURN credentials and minimize invite and infrastructure metadata. |
 | Device and browser security | Harden persistent identity-key handling, enforce a strict CSP with response headers and review the browser and dependency supply chain. |
