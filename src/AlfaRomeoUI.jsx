@@ -500,11 +500,91 @@ const activeFileStatuses = new Set([
   "receiving",
 ]);
 
+function PeerVerification({ changed, localFingerprint, trustIdentity }) {
+  const [expected, setExpected] = useState("");
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
+
+  async function verify(event) {
+    event.preventDefault();
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await trustIdentity(expected);
+      if (!result?.ok) setError(result?.error || "Verification failed. Reconnect and try again.");
+    } catch {
+      setError("Verification failed. Reconnect and try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function copyLocal() {
+    try {
+      await navigator.clipboard.writeText(localFingerprint);
+      setCopied(true);
+    } catch {
+      setCopied(false);
+    }
+  }
+
+  return (
+    <div className="trust-banner-container">
+      <form onSubmit={verify} className={`trust-banner slide-down ${changed ? "trust-banner-danger" : "trust-banner-warn"}`}>
+        <div className="flex flex-col gap-3 w-full min-w-0">
+          <div className="flex items-start gap-3">
+            <AlertTriangle size={16} style={{ color: changed ? "var(--error)" : "var(--warn)", flexShrink: 0, marginTop: "2px" }} />
+            <div>
+              <div className="trust-banner-title">
+                {changed ? "Identity changed — re-verification required" : "Verify your contact independently"}
+              </div>
+              <p className="caption" style={{ color: "var(--ink-muted)" }}>
+                {changed ? "The key differs from your saved verification. Do not continue unless your contact confirms the change." : "A signed handshake alone does not identify your contact."}
+                {" Ask your contact to share their own fingerprint in person or through an already trusted channel. Enter that complete value below. Do not use a fingerprint from this unverified connection."}
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="label-caps">YOUR FINGERPRINT</span>
+            <span className="caption font-mono break-all">{localFingerprint || "CALCULATING…"}</span>
+            <button type="button" className="btn-ghost btn-sm" disabled={!localFingerprint} onClick={copyLocal}>
+              <Copy size={13} /> {copied ? "Copied" : "Copy yours"}
+            </button>
+          </div>
+          <label className="caption" htmlFor="independent-fingerprint">Contact’s fingerprint from your trusted channel</label>
+          <input
+            id="independent-fingerprint"
+            className="field w-full font-mono"
+            type="text"
+            maxLength={128}
+            autoComplete="off"
+            spellCheck={false}
+            value={expected}
+            onChange={(event) => { setExpected(event.target.value); setError(""); }}
+            placeholder="32 hexadecimal characters"
+            aria-describedby={error ? "fingerprint-error" : undefined}
+            aria-invalid={Boolean(error)}
+            disabled={busy}
+            required
+          />
+          {error && <p id="fingerprint-error" role="alert" className="caption" style={{ color: "var(--error)" }}>{error}</p>}
+          <button type="submit" className="btn-accent btn-sm self-start" disabled={busy || !expected.trim() || !localFingerprint}>
+            <CheckCheck size={13} /> {busy ? "Verifying…" : changed ? "Verify changed identity" : "Verify contact"}
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 function ChatScreen({
   peerId,
   status,
   trust,
   fingerprint,
+  localFingerprint,
   ratchetEpoch,
   messages,
   input,
@@ -525,7 +605,7 @@ function ChatScreen({
     endRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages]);
 
-  const isSecure = status === "secure";
+  const isSecure = status === "secure" && trust === "verified";
   const isHandshaking = status === "handshaking";
   const activeAlly = friends.find((f) => f.id === peerId);
   const title = activeAlly?.displayName || `${peerId?.slice(0, 16)}…`;
@@ -543,7 +623,7 @@ function ChatScreen({
             <div className="header-peer-id">
               {activeAlly ? (
                 <span className="inline-flex items-center gap-2">
-                  <Shield size={11} style={{ color: "var(--brand)" }} /> Pinned ally
+                  <Shield size={11} style={{ color: "var(--brand)" }} /> {isSecure ? "Verified contact" : "Saved contact"}
                 </span>
               ) : (
                 <span>Unsaved contact</span>
@@ -578,47 +658,27 @@ function ChatScreen({
       </header>
 
       {/* TRUST BANNER */}
-      {trust !== "verified" && status !== "handshaking" && (
-        <div className="trust-banner-container">
-          <div className={`trust-banner slide-down ${trust === "changed" ? "trust-banner-danger" : "trust-banner-warn"}`}>
-            <div className="flex items-start gap-3">
-              <AlertTriangle
-                size={16}
-                style={{ color: trust === "changed" ? "var(--error)" : "var(--warn)", flexShrink: 0, marginTop: "2px" }}
-              />
-              <div>
-                <div className="trust-banner-title">
-                  {trust === "changed" ? "Identity Changed — Potential MITM Alert" : "Peer Identity Unverified"}
-                </div>
-                <div className="caption" style={{ color: "var(--ink-muted)" }}>
-                  {trust === "changed"
-                    ? "Remote key fingerprint differs from previously pinned trust record. Verification required."
-                    : "Mutual ECDSA verification complete. Confirm fingerprint to permanently pin identity."}
-                </div>
-              </div>
-            </div>
-            <button className="btn-accent btn-sm" onClick={trustIdentity}>
-              <CheckCheck size={13} /> Trust Identity
-            </button>
-          </div>
+      {status === "verification_required" && trust !== "verified" && (
+        <PeerVerification key={`${peerId}:${trust}`} changed={trust === "changed"} localFingerprint={localFingerprint} trustIdentity={trustIdentity} />
+      )}
+
+      {/* FINGERPRINT STRIP — do not expose the presented peer value as a source for verification */}
+      {isSecure && (
+        <div className="fingerprint-strip">
+          <Fingerprint size={12} style={{ color: "var(--brand)" }} />
+          <span className="label-caps" style={{ color: "var(--brand)" }}>VERIFIED FINGERPRINTS:</span>
+          <span className="caption font-mono fingerprint-value">{fingerprint}</span>
         </div>
       )}
 
-      {/* FINGERPRINT STRIP */}
-      <div className="fingerprint-strip">
-        <Fingerprint size={12} style={{ color: "var(--brand)" }} />
-        <span className="label-caps" style={{ color: "var(--brand)" }}>FINGERPRINT:</span>
-        <span className="caption font-mono fingerprint-value">{fingerprint || "CALCULATING…"}</span>
-      </div>
-
       {/* MESSAGE STREAM */}
       <div className="chat-messages-scroll">
-        {messages.length === 0 ? (
+        {!isSecure || messages.length === 0 ? (
           <div className="empty-chat-state">
             <MessageSquare size={36} style={{ color: "var(--hairline)" }} />
-            <div className="empty-chat-text">ENCRYPTED CHANNEL SECURED</div>
+            <div className="empty-chat-text">{isSecure ? "ENCRYPTED CHANNEL SECURED" : "CHAT LOCKED UNTIL PEER VERIFICATION"}</div>
             <div className="caption text-center" style={{ maxWidth: "420px" }}>
-              Messages and files stream with zero-knowledge Double Ratchet cryptography and single-use session keys.
+              {isSecure ? "Messages and files use the experimental encrypted session." : "Verify the contact before exchanging messages or files."}
             </div>
           </div>
         ) : (
@@ -638,7 +698,7 @@ function ChatScreen({
       </div>
 
       {/* ACTIVE FILE TRANSFERS */}
-      {fileTransfers && fileTransfers.length > 0 && (
+      {isSecure && fileTransfers && fileTransfers.length > 0 && (
         <div className="file-transfers-panel">
           <div className="label-caps mb-2" style={{ color: "var(--ink-muted)" }}>TELEMETRY FILE STREAM</div>
           <div className="file-transfers-grid">
@@ -748,6 +808,7 @@ export default function AlfaRomeoUI({
   status,
   trust,
   fingerprint,
+  localFingerprint,
   ratchetEpoch,
   messages,
   input,
@@ -804,6 +865,7 @@ export default function AlfaRomeoUI({
             status={status}
             trust={trust}
             fingerprint={fingerprint}
+            localFingerprint={localFingerprint}
             ratchetEpoch={ratchetEpoch}
             messages={messages}
             input={input}
