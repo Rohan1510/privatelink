@@ -1,231 +1,104 @@
-/* ========================================================================= */
-/* === FRIENDS STORE SERVICE (ZERO-KNOWLEDGE PERSISTENCE & DEEP LINKS) ===== */
-/* ========================================================================= */
-
-import { isValidFingerprint } from "./trustStore.js";
-
+/* Routing-only contact cards. Verified fingerprints live separately in trustStore. */
 const MAX_FRIENDS = 100;
-const PEER_ID_REGEX = /^[a-zA-Z0-9_\-:]{1,128}$/;
+const PEER_ID = /^[a-zA-Z0-9_:-]{1,128}$/;
 
-/**
- * Returns the scoped localStorage key for a specific local user
- */
 export function getFriendsStorageKey(userId) {
-  if (!userId || typeof userId !== "string") {
-    return "privatelink_friends_anonymous";
-  }
-  // Sanitize userId to prevent storage key collisions
-  const safeUserId = userId.replace(/[^a-zA-Z0-9_-]/g, "");
-  return `privatelink_friends_${safeUserId}`;
+  const safe = typeof userId === "string" ? userId.replace(/[^a-zA-Z0-9_-]/g, "") : "";
+  return `privatelink_friends_${safe || "anonymous"}`;
 }
 
-/**
- * Derives a deterministic PeerJS ID from a local user ID
- */
+// Legacy helper is retained only for recognizing old addresses; new links use the live routing ID.
 export function getDeterministicPeerId(userId) {
-  if (!userId || typeof userId !== "string") return null;
-  const safeId = userId.replace(/[^a-zA-Z0-9_-]/g, "");
-  return `pl-${safeId}`;
+  if (typeof userId !== "string" || !userId) return null;
+  const safe = userId.replace(/[^a-zA-Z0-9_-]/g, "");
+  return safe ? `pl-${safe}` : null;
 }
 
-/**
- * Validates a FriendContact object schema
- */
 export function isValidFriendRecord(record) {
-  if (!record || typeof record !== "object") return false;
-  if (typeof record.id !== "string" || !PEER_ID_REGEX.test(record.id)) return false;
-  if (!isValidFingerprint(record.fingerprint)) return false;
-  if (record.email && typeof record.email !== "string") return false;
-  if (record.displayName && typeof record.displayName !== "string") return false;
-  return true;
+  return !!record && typeof record === "object" && typeof record.id === "string" &&
+    PEER_ID.test(record.id) && (record.displayName === undefined || typeof record.displayName === "string");
 }
 
-/**
- * Retrieve all saved friends for the given user
- */
+function cleanFriend(record, previous) {
+  return {
+    id: record.id,
+    // A purely local alias, never put into an invite. Preserve it on re-import.
+    displayName: record.displayName?.trim().slice(0, 50) || previous?.displayName || `Contact ${record.id.slice(-6)}`,
+  };
+}
+
 export function getFriends(userId) {
   try {
-    if (typeof localStorage === "undefined") return [];
     const key = getFriendsStorageKey(userId);
     const raw = localStorage.getItem(key);
     if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      console.warn("[FriendsStore] Invalid storage format, resetting.");
-      return [];
+    const list = JSON.parse(raw);
+    if (!Array.isArray(list)) return [];
+    const unique = new Map();
+    for (const record of list) {
+      if (isValidFriendRecord(record) && !unique.has(record.id)) unique.set(record.id, cleanFriend(record));
+      if (unique.size === MAX_FRIENDS) break;
     }
-    return parsed.filter(isValidFriendRecord);
-  } catch (err) {
-    console.error("[FriendsStore] Failed to load friends:", err);
-    return [];
-  }
+    const clean = [...unique.values()];
+    // Drop legacy email, account ID, claimed fingerprints and timestamps at rest.
+    try {
+      const serialized = JSON.stringify(clean);
+      if (raw !== serialized) localStorage.setItem(key, serialized);
+    } catch { /* no network transfer; return only minimized local records */ }
+    return clean;
+  } catch { return []; }
 }
 
-/**
- * Save or update a friend contact in the user's scoped store
- */
 export function saveFriend(userId, friend) {
   try {
-    if (typeof localStorage === "undefined") return null;
-    if (!isValidFriendRecord(friend)) {
-      console.warn("[FriendsStore] Rejected invalid friend record:", friend);
-      return null;
-    }
-
+    if (!isValidFriendRecord(friend)) return null;
     const key = getFriendsStorageKey(userId);
     const existing = getFriends(userId);
-
-    const cleanRecord = {
-      id: friend.id,
-      userId: friend.userId || friend.id,
-      email: (friend.email || "").trim().slice(0, 120),
-      displayName: (friend.displayName || friend.email?.split("@")[0] || "Agent").trim().slice(0, 50),
-      fingerprint: friend.fingerprint,
-      addedAt: friend.addedAt || Date.now(),
-      lastConnectedAt: friend.lastConnectedAt || null,
-    };
-
-    // Update existing friend with same ID or add new
-    const filtered = existing.filter((f) => f.id !== cleanRecord.id && f.fingerprint !== cleanRecord.fingerprint);
-    const updated = [cleanRecord, ...filtered].slice(0, MAX_FRIENDS);
-
-    localStorage.setItem(key, JSON.stringify(updated));
-    return cleanRecord;
-  } catch (err) {
-    console.error("[FriendsStore] Failed to save friend:", err);
-    return null;
-  }
+    const clean = cleanFriend(friend, existing.find(f => f.id === friend.id));
+    localStorage.setItem(key, JSON.stringify([clean, ...existing.filter(f => f.id !== clean.id)].slice(0, MAX_FRIENDS)));
+    return clean;
+  } catch { return null; }
 }
 
-/**
- * Remove a friend from the user's scoped store
- */
 export function removeFriend(userId, friendId) {
   try {
-    if (typeof localStorage === "undefined") return [];
-    const key = getFriendsStorageKey(userId);
-    const existing = getFriends(userId);
-    const filtered = existing.filter((f) => f.id !== friendId);
-    localStorage.setItem(key, JSON.stringify(filtered));
-    return filtered;
-  } catch (err) {
-    console.error("[FriendsStore] Failed to remove friend:", err);
-    return [];
-  }
+    const list = getFriends(userId).filter(f => f.id !== friendId);
+    localStorage.setItem(getFriendsStorageKey(userId), JSON.stringify(list));
+    return list;
+  } catch { return []; }
 }
 
-/**
- * Find a saved friend by their PeerJS ID
- */
 export function findFriendByPeerId(userId, peerId) {
-  if (!peerId) return null;
-  const friends = getFriends(userId);
-  return friends.find((f) => f.id === peerId) || null;
+  return getFriends(userId).find(f => f.id === peerId) || null;
 }
 
-/**
- * Find a saved friend by their ECDSA identity fingerprint
- */
-export function findFriendByFingerprint(userId, fingerprint) {
-  if (!fingerprint) return null;
-  const friends = getFriends(userId);
-  return friends.find((f) => f.fingerprint === fingerprint) || null;
-}
-
-/**
- * Helper to safely encode string to base64
- */
-function safeB64Encode(str) {
-  if (typeof btoa !== "undefined") {
-    return btoa(encodeURIComponent(str).replace(/%([0-9A-F]{2})/g, (match, p1) => String.fromCharCode("0x" + p1)));
-  }
-  return Buffer.from(str, "utf-8").toString("base64");
-}
-
-/**
- * Helper to safely decode base64 string
- */
-function safeB64Decode(str) {
-  if (typeof atob !== "undefined") {
-    return decodeURIComponent(
-      Array.prototype.map
-        .call(atob(str), (c) => "%" + ("00" + c.charCodeAt(0).toString(16)).slice(-2))
-        .join("")
-    );
-  }
-  return Buffer.from(str, "base64").toString("utf-8");
-}
-
-/**
- * Generates an encrypted contact card invite payload
- */
-export function generateInvitePayload(user, fingerprint, origin = "") {
-  if (!user || !isValidFingerprint(fingerprint)) return null;
-
-  const peerId = getDeterministicPeerId(user.userId) || user.userId;
-  const payloadObj = {
-    v: 1,
-    id: peerId,
-    uid: user.userId,
-    email: user.email || "",
-    name: user.displayName || user.username || (user.email ? user.email.split("@")[0] : "Agent"),
-    fp: fingerprint,
-    ts: Date.now(),
-  };
-
-  const jsonStr = JSON.stringify(payloadObj);
-  const token = safeB64Encode(jsonStr);
-
+/** A v2 invitation carries only the live opaque address. It is not encrypted or authenticated. */
+export function generateInvitePayload(peerId, origin = "") {
+  if (typeof peerId !== "string" || !PEER_ID.test(peerId)) return null;
+  const payload = { v: 2, id: peerId };
+  const token = btoa(JSON.stringify(payload)).replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
   const baseUrl = origin || (typeof window !== "undefined" ? `${window.location.origin}${window.location.pathname}` : "");
-  const url = baseUrl ? `${baseUrl}#invite=${token}` : `#invite=${token}`;
-
-  return { token, url, payload: payloadObj };
+  return { token, url: `${baseUrl}#invite=${token}`, payload };
 }
 
-/**
- * Parses and validates an invite token or deep-link hash
- */
-export function parseInvitePayload(tokenOrUrl) {
-  if (!tokenOrUrl || typeof tokenOrUrl !== "string") return null;
-
+export function parseInvitePayload(value) {
+  if (typeof value !== "string" || !value.trim() || value.length > 2048) return null;
   try {
-    let cleanToken = tokenOrUrl.trim();
-
-    // If a full URL or hash was passed, extract the token
-    if (cleanToken.includes("#invite=")) {
-      cleanToken = cleanToken.split("#invite=")[1];
-    } else if (cleanToken.includes("invite=")) {
-      cleanToken = cleanToken.split("invite=")[1];
-    }
-
-    // Clean up any remaining URL parameter artifacts
-    cleanToken = cleanToken.split("&")[0];
-
-    const decodedStr = safeB64Decode(cleanToken);
-    const parsed = JSON.parse(decodedStr);
-
-    if (
-      !parsed ||
-      typeof parsed !== "object" ||
-      !parsed.id ||
-      typeof parsed.id !== "string" ||
-      !PEER_ID_REGEX.test(parsed.id) ||
-      !isValidFingerprint(parsed.fp)
-    ) {
-      return null;
-    }
-
-    return {
-      id: parsed.id,
-      userId: parsed.uid || parsed.id,
-      email: parsed.email || "",
-      displayName: parsed.name || (parsed.email ? parsed.email.split("@")[0] : "Agent"),
-      fingerprint: parsed.fp,
-      addedAt: Date.now(),
-      lastConnectedAt: null,
-    };
-  } catch (err) {
-    console.warn("[FriendsStore] Failed to parse invite payload:", err);
-    return null;
-  }
+    let token = value.trim();
+    if (token.includes("#invite=")) {
+      const index = token.indexOf("#invite=");
+      const base = token.slice(0, index);
+      if (base && !/^https?:\/\//i.test(base)) return null;
+      token = token.slice(index + "#invite=".length);
+    } else if (token.startsWith("invite=")) token = token.slice(7);
+    token = token.split("&")[0];
+    if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(token) || token.length > 1600) return null;
+    const decoded = atob(token.replaceAll("-", "+").replaceAll("_", "/"));
+    const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Uint8Array.from(decoded, c => c.charCodeAt(0))));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || ![1, 2].includes(parsed.v) ||
+        typeof parsed.id !== "string" || !PEER_ID.test(parsed.id)) return null;
+    if (parsed.v === 2 && Object.keys(parsed).some(key => key !== "v" && key !== "id")) return null;
+    // Old invite fields are deliberately ignored; they are not proof of identity.
+    return { id: parsed.id };
+  } catch { return null; }
 }

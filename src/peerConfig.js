@@ -1,34 +1,62 @@
-/* ========================================================================= */
-/* === PEERJS SIGNALING & NETWORK CONFIGURATION ============================ */
-/* ========================================================================= */
+import { TURN_TTL_SECONDS, TURN_REFRESH_MARGIN_MS, isSecureTurnUrl, isValidSignal } from "./relayPolicy.js";
 
-const TURN_URL = import.meta.env.VITE_TURN_URL;
-const TURN_USERNAME = import.meta.env.VITE_TURN_USERNAME;
-const TURN_CREDENTIAL = import.meta.env.VITE_TURN_CREDENTIAL;
+const ROUTING_KEY = "privatelink-routing-id-v2";
+const ROUTING_ID = /^pl-[0-9a-f]{32}$/;
 
-const hasRelayConfiguration = Boolean(TURN_URL && TURN_USERNAME && TURN_CREDENTIAL);
-
-if (import.meta.env.PROD && !hasRelayConfiguration) {
-  console.warn("[PeerConfig] VITE_TURN_URL environment variables not configured. Falling back to Google STUN servers.");
+export function createRoutingId() {
+  return "pl-" + Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
 }
 
-export const PEER_CONFIG = {
-  debug: 0,
-  config: {
-    iceTransportPolicy: hasRelayConfiguration ? "relay" : "all",
-    iceServers: hasRelayConfiguration
-      ? [
-          {
-            urls: TURN_URL,
-            username: TURN_USERNAME,
-            credential: TURN_CREDENTIAL,
-          },
-        ]
-      : [
-          { urls: "stun:stun.l.google.com:19302" },
-          { urls: "stun:stun1.l.google.com:19302" },
-          { urls: "stun:stun2.l.google.com:19302" }
-        ],
-    sdpSemantics: "unified-plan"
+/** Separate opaque signaling ID from the device's local profile identifier. */
+export function getRoutingId() {
+  try {
+    const existing = localStorage.getItem(ROUTING_KEY);
+    if (ROUTING_ID.test(existing || "")) return existing;
+  } catch { /* storage unavailable: use a new temporary address */ }
+  const id = createRoutingId();
+  try { localStorage.setItem(ROUTING_KEY, id); } catch { /* temporary address */ }
+  return id;
+}
+
+export async function loadRelayConfig({ fetchImpl = globalThis.fetch, signal, now = Date.now } = {}) {
+  const request = new AbortController();
+  const abort = () => request.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(abort, 10_000);
+  let data;
+  try {
+    const response = await fetchImpl("/api/turn-credentials", {
+      method: "POST", cache: "no-store", credentials: "omit", redirect: "error", signal: request.signal,
+      headers: { Accept: "application/json" },
+    });
+    if (!response.ok) throw new Error("Private relay unavailable");
+    data = await response.json();
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
   }
-};
+  if (request.signal.aborted) throw new Error("Private relay request cancelled");
+  const timestamp = now();
+  if (!data || !Array.isArray(data.urls) || data.urls.length < 1 || data.urls.length > 4 ||
+      !data.urls.every(isSecureTurnUrl) ||
+      typeof data.username !== "string" || !/^\d{10,13}:[0-9a-f]{32}$/.test(data.username) ||
+      typeof data.credential !== "string" || !/^[A-Za-z0-9+/]{27}=$/.test(data.credential) ||
+      !Number.isSafeInteger(data.expiresAt) || data.expiresAt !== Number(data.username.split(":")[0]) * 1000 ||
+      data.expiresAt <= timestamp + TURN_REFRESH_MARGIN_MS ||
+      data.expiresAt > timestamp + (TURN_TTL_SECONDS + 60) * 1000 ||
+      (data.signal !== undefined && !isValidSignal(data.signal))) {
+    throw new Error("Invalid or expired relay configuration");
+  }
+  return {
+    expiresAt: data.expiresAt,
+    options: {
+      debug: 0, secure: true,
+      ...(data.signal ? { host: data.signal.host, port: data.signal.port, path: data.signal.path } : {}),
+      config: {
+        iceTransportPolicy: "relay",
+        iceServers: [{ urls: data.urls, username: data.username, credential: data.credential }],
+      },
+    },
+  };
+}
