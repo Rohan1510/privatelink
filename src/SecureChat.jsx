@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Peer } from "peerjs";
 import { loadOrCreateIdentity } from "./identity";
 import { generateDHKeyPair, computeDHSecret, DoubleRatchetSession } from "./ratchet";
+import { createSignedHandshake, verifySignedHandshake, deriveSessionMaterial, importConfirmationKey, createKeyConfirmation, verifyKeyConfirmation, HANDSHAKE_MAX_AGE_MS, PROTOCOL_VERSION } from "./handshake";
+import { sendSessionEnvelope, receiveSessionEnvelope } from "./sessionTransport";
 import { loadTrustedStore, saveTrustedStore, peerTrustState, verifyPeerFingerprint, revokePeerPin } from "./trustStore";
 import { PEER_CONFIG } from "./peerConfig";
 import {
@@ -30,10 +32,10 @@ import {
 /* ========================================================================= */
 
 const MAX_PACKET_SIZE_BYTES = 64 * 1024; // 64 KB
-const HANDSHAKE_MAX_AGE_MS = 60_000;      // 60 seconds
 const MAX_NONCES = 1000;
 const MAX_MESSAGE_LENGTH = 8192;          // 8 KB text per message
 const MAX_UNVERIFIED_PACKETS = 32;
+const HANDSHAKE_TIMEOUT_MS = 20_000;
 
 // Timestamped sliding window nonce eviction map
 const seenHandshakeNonces = new Map();
@@ -45,21 +47,9 @@ function evictOldNonces() {
       seenHandshakeNonces.delete(nonce);
     }
   }
-  if (seenHandshakeNonces.size > MAX_NONCES) {
+  if (seenHandshakeNonces.size >= MAX_NONCES) {
     const oldestKey = seenHandshakeNonces.keys().next().value;
     if (oldestKey) seenHandshakeNonces.delete(oldestKey);
-  }
-}
-
-const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
-const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-
-function isValidBase64String(str, minLen = 1, maxLen = 8192) {
-  if (typeof str !== "string" || str.length < minLen || str.length > maxLen) return false;
-  try {
-    return btoa(atob(str)) === str;
-  } catch {
-    return false;
   }
 }
 
@@ -86,20 +76,6 @@ async function fingerprint(pubKeyRaw) {
   const hex = hashArray.map((b) => b.toString(16).padStart(2, "0")).join("");
   // Canonical 8-chunk formatted fingerprint
   return hex.toUpperCase().match(/.{1,4}/g).slice(0, 8).join(" ");
-}
-
-function handshakePayload(pkt) {
-  return new TextEncoder().encode(
-    JSON.stringify({
-      v: 1,
-      from: pkt.from,
-      to: pkt.to,
-      sessionPub: pkt.sessionPub,
-      nonce: pkt.nonce,
-      replyTo: pkt.replyTo || "",
-      timestamp: pkt.timestamp,
-    })
-  );
 }
 
 /* ========================================================================= */
@@ -129,7 +105,6 @@ export default function SecureChat({ user, onRename } = {}) {
   const sessionRef = useRef({});
   const trustedRef = useRef(loadTrustedStore());
   const queuedPacketsRef = useRef([]);
-  const failedDecryptionsRef = useRef(0);
   const trustRef = useRef("unverified");
   const statusRef = useRef("disconnected");
   const outgoingFilesRef = useRef(new Map());
@@ -172,6 +147,7 @@ export default function SecureChat({ user, onRename } = {}) {
 
     console.warn("[SecureChat] connection reset:", reason);
 
+    clearTimeout(sessionRef.current?.handshakeTimer);
     if (sessionRef.current?.ratchet) {
       try {
         sessionRef.current.ratchet.destroy();
@@ -181,16 +157,18 @@ export default function SecureChat({ user, onRename } = {}) {
     }
 
     const closingConn = connRef.current;
+    const pending = pendingConnRef.current;
+    pendingConnRef.current = null;
     connRef.current = null;
     sessionRef.current = {};
     try {
       closingConn?.close();
+      if (pending && pending !== closingConn) pending.close();
     } catch (err) {
       console.warn("Connection close warning:", err);
     }
 
     queuedPacketsRef.current = [];
-    failedDecryptionsRef.current = 0;
     outgoingFilesRef.current.clear();
     incomingFilesRef.current.forEach(releaseIncomingFile);
     incomingFilesRef.current.clear();
@@ -209,71 +187,33 @@ export default function SecureChat({ user, onRename } = {}) {
   }, []);
 
   /* ===== SEND HANDSHAKE ===== */
-  const sendHandshake = useCallback(async (conn, state, replyTo = "") => {
+  const prepareHandshake = useCallback(async (conn, state, replyTo = "") => {
     const identity = identityRef.current;
-    const session = state.session;
     const isActive = () => connRef.current === conn && sessionRef.current === state;
-    if (!isActive() || !identity || !session) throw new Error("Handshake unavailable");
-
-    const sessionPubRaw = await crypto.subtle.exportKey(
-      "raw",
-      session.publicKey
-    );
-
-    const nonce = crypto.getRandomValues(new Uint8Array(16));
-    const nonceB64 = b64(nonce);
-    const timestamp = Date.now();
-    const currentMyId = myIdRef.current || peerRef.current?.id;
-
-    const unsignedPacket = {
-      v: 1,
-      from: currentMyId,
-      to: conn.peer,
-      sessionPub: b64(sessionPubRaw),
-      nonce: nonceB64,
-      replyTo,
-      timestamp,
-    };
-
-    const sig = await crypto.subtle.sign(
-      { name: "ECDSA", hash: "SHA-256" },
-      identity.privateKey,
-      handshakePayload(unsignedPacket)
-    );
-
-    if (!isActive()) throw new Error("Handshake session changed");
-    if (!replyTo) state.localNonce = nonceB64;
-
-    conn.send({
-      type: "handshake",
-      ...unsignedPacket,
-      identityPub: b64(identity.publicKeyRaw),
-      sig: b64(sig),
+    if (!isActive() || !identity || !state.session) throw new Error("Handshake unavailable");
+    const packet = await createSignedHandshake({
+      from: myIdRef.current || peerRef.current?.id, to: conn.peer,
+      identity, sessionPublicKey: state.session.publicKey, replyTo,
     });
+    if (!isActive()) throw new Error("Handshake session changed");
+    state.localHandshake = packet;
+    return packet;
   }, []);
 
   /* ===== PROCESS INBOUND RATCHET PACKET ===== */
   async function sendSecureEnvelope(envelope) {
-    const session = sessionRef.current;
+    const state = sessionRef.current;
     const conn = connRef.current;
-    if (trustRef.current !== "verified" || statusRef.current !== "secure" || !session.ratchet || !conn?.open) {
-      throw new Error("Secure connection is not available");
+    const isCurrent = () => sessionRef.current === state && connRef.current === conn;
+    const isActive = () => isCurrent() && !!conn?.open && trustRef.current === "verified" && statusRef.current === "secure";
+    if (!isActive() || !state.ratchet) throw new Error("Secure connection is not available");
+    try {
+      await sendSessionEnvelope(state, conn, isActive, envelope);
+      if (isActive()) setRatchetEpoch(state.ratchet.ratchetCount);
+    } catch (err) {
+      if (isCurrent()) cleanupAndReset(conn, "Encrypted send failed; reconnect required");
+      throw err;
     }
-    const assertConnected = () => {
-      if (sessionRef.current !== session || connRef.current !== conn || !conn.open || trustRef.current !== "verified" || statusRef.current !== "secure") {
-        throw new Error("Secure connection is not available");
-      }
-    };
-    // File offers, acceptances, and cancellations share the chat packet order.
-    const sendPacket = (session.packetQueue ?? Promise.resolve()).then(async () => {
-      assertConnected();
-      const pkt = await session.ratchet.encrypt(JSON.stringify(envelope));
-      assertConnected();
-      conn.send(pkt);
-      setRatchetEpoch(session.ratchet.ratchetCount);
-    });
-    session.packetQueue = sendPacket.catch(() => {});
-    await sendPacket;
   }
 
   const startOutboundFileTransfer = useCallback((transferId) => {
@@ -483,32 +423,16 @@ export default function SecureChat({ user, onRename } = {}) {
   }, [startOutboundFileTransfer, stopFileTransfer]);
 
   const processInboundRatchetPacket = useCallback((pkt) => {
-    const session = sessionRef.current;
-    const readPacket = (session.packetQueue ?? Promise.resolve()).then(async () => {
-      if (sessionRef.current !== session || trustRef.current !== "verified" || statusRef.current !== "secure") return;
-      try {
-        const text = await session.ratchet.decrypt(pkt);
-        if (sessionRef.current !== session) return;
-        if (typeof text === "string" && text.length <= MAX_MESSAGE_LENGTH * 2) {
-          setRatchetEpoch(session.ratchet.ratchetCount);
-          try {
-            handleInboundEnvelope(JSON.parse(text));
-          } catch {
-            // Backward-compatible rendering for messages created before typed envelopes.
-            setMessages((m) => [...m, { from: "peer", text }]);
-          }
-        }
-      } catch (err) {
-        if (sessionRef.current !== session) return;
-        console.error("Failed to decrypt ratchet message:", err);
-        failedDecryptionsRef.current++;
-        if (failedDecryptionsRef.current > 10) {
-          cleanupAndReset(connRef.current, "Too many decryption failures");
-        }
-      }
+    const state = sessionRef.current;
+    const conn = connRef.current;
+    const isCurrent = () => sessionRef.current === state && connRef.current === conn;
+    const isActive = () => isCurrent() && !!conn?.open && trustRef.current === "verified" && statusRef.current === "secure";
+    return receiveSessionEnvelope(state, isActive, pkt, (envelope) => {
+      setRatchetEpoch(state.ratchet.ratchetCount);
+      handleInboundEnvelope(envelope);
+    }).catch(() => {
+      if (isCurrent()) cleanupAndReset(conn, "Encrypted packet authentication or processing failed; reconnect required");
     });
-    session.packetQueue = readPacket;
-    return readPacket;
   }, [cleanupAndReset, handleInboundEnvelope]);
 
   /* ===== CONNECTION & HANDSHAKE MANAGEMENT ===== */
@@ -524,14 +448,37 @@ export default function SecureChat({ user, onRename } = {}) {
     setTrust("unverified");
     trustRef.current = "unverified";
     queuedPacketsRef.current = [];
-    failedDecryptionsRef.current = 0;
 
-    const state = { session: null, localNonce: null, handshakeAccepted: false, handshakeInProgress: false, trustReady: false };
+    const state = { session: null, localHandshake: null, handshakeAccepted: false, handshakeInProgress: false, trustReady: false, confirmationReady: false, confirming: false, pendingConfirmation: null };
     sessionRef.current = state;
     const isActive = () => connRef.current === conn && sessionRef.current === state;
+    state.handshakeTimer = setTimeout(() => { if (isActive()) cleanupAndReset(conn, "Authenticated handshake timed out"); }, HANDSHAKE_TIMEOUT_MS);
     const ready = generateDHKeyPair().then((session) => { state.session = session; return session; });
     conn.on("close", () => { if (isActive()) cleanupAndReset(conn, "Connection closed"); });
     conn.on("error", () => { if (isActive()) cleanupAndReset(conn, "Connection error"); });
+
+    const finishConfirmation = async (packet) => {
+      if (!isActive()) return;
+      if (state.confirming || state.trustReady || !state.confirmationReady) throw new Error("Unexpected key confirmation");
+      state.confirming = true;
+      await verifyKeyConfirmation(packet, state.confirmationKey, state.confirmationContext,
+        initiator ? "responder" : "initiator");
+      if (!isActive()) return;
+      state.confirmationKey = null;
+      state.confirmationContext = null;
+      clearTimeout(state.handshakeTimer);
+      state.trustReady = true;
+      trustedRef.current = loadTrustedStore();
+      const decision = peerTrustState(trustedRef.current, conn.peer, state.peerFingerprint);
+      trustRef.current = decision;
+      statusRef.current = decision === "verified" ? "secure" : "verification_required";
+      setTrust(decision);
+      setStatus(statusRef.current);
+      if (decision === "verified") {
+        const queued = queuedPacketsRef.current.splice(0);
+        await Promise.all(queued.map(processInboundRatchetPacket));
+      }
+    };
 
     conn.on("data", async (pkt) => {
       if (!isActive()) return;
@@ -563,114 +510,81 @@ export default function SecureChat({ user, onRename } = {}) {
           evictOldNonces();
 
           const currentMyId = myIdRef.current || peerRef.current?.id;
-
-          if (
-            pkt.v !== 1 ||
-            pkt.from !== conn.peer ||
-            !currentMyId ||
-            pkt.to !== currentMyId ||
-            !isValidBase64String(pkt.nonce, 1, 256) ||
-            !isValidBase64String(pkt.sessionPub, 1, 1024) ||
-            !isValidBase64String(pkt.identityPub, 1, 1024) ||
-            !isValidBase64String(pkt.sig, 1, 1024) ||
-            !Number.isSafeInteger(pkt.timestamp) ||
-            Math.abs(Date.now() - pkt.timestamp) > HANDSHAKE_MAX_AGE_MS ||
-            seenHandshakeNonces.has(pkt.nonce) ||
-            (initiator && pkt.replyTo !== state.localNonce) ||
-            (!initiator && pkt.replyTo)
-          ) {
-            alert("Handshake rejected (invalid signature, expired timestamp, or target mismatch)");
-            cleanupAndReset(conn, "Rejected invalid handshake");
+          if (pkt.v !== PROTOCOL_VERSION) {
+            alert("Incompatible PrivateLink protocol. Refresh both clients and reconnect.");
+            cleanupAndReset(conn, "Protocol version rejected");
             return;
           }
-
-          let peerIdentityPubRaw, peerSessionPubRaw, peerIdentityPub, peerSessionPub;
-
-          try {
-            peerIdentityPubRaw = unb64(pkt.identityPub);
-            peerSessionPubRaw = unb64(pkt.sessionPub);
-
-            peerIdentityPub = await crypto.subtle.importKey(
-              "raw",
-              peerIdentityPubRaw,
-              { name: "ECDSA", namedCurve: "P-256" },
-              true,
-              ["verify"]
-            );
-
-            peerSessionPub = await crypto.subtle.importKey(
-              "raw",
-              peerSessionPubRaw,
-              { name: "ECDH", namedCurve: "P-256" },
-              true,
-              []
-            );
-          } catch (err) {
-            if (isActive()) {
-              console.error("Failed to import key from handshake packet:", err);
-              cleanupAndReset(conn, "Invalid key format in handshake");
-            }
-            return;
-          }
-
-          const valid = await crypto.subtle.verify(
-            { name: "ECDSA", hash: "SHA-256" },
-            peerIdentityPub,
-            unb64(pkt.sig),
-            handshakePayload(pkt)
-          );
-
+          const expectedReply = initiator ? state.localHandshake?.nonce : "";
+          if (typeof expectedReply !== "string" || seenHandshakeNonces.has(pkt.nonce)) throw new Error("Unexpected or replayed handshake");
+          const verified = await verifySignedHandshake(pkt, { from: conn.peer, to: currentMyId, replyTo: expectedReply });
           if (!isActive()) return;
-          if (!valid || seenHandshakeNonces.has(pkt.nonce)) {
-            alert("🚨 Identity signature verification failed");
-            cleanupAndReset(conn, "Invalid identity signature");
-            return;
-          }
+          if (seenHandshakeNonces.has(verified.packet.nonce)) throw new Error("Replayed handshake");
+          evictOldNonces();
+          seenHandshakeNonces.set(verified.packet.nonce, Date.now());
 
-          seenHandshakeNonces.set(pkt.nonce, Date.now());
-
-          const sharedSecretBits = await computeDHSecret(
-            session.privateKey,
-            peerSessionPub
-          );
-
+          // Both signed messages bind the fresh ECDH exchange to this session.
+          const localHello = initiator ? state.localHandshake : await prepareHandshake(conn, state, verified.packet.nonce);
+          if (!isActive()) return;
+          const shared = await computeDHSecret(session.privateKey, verified.peerSessionPub);
           const ratchet = new DoubleRatchetSession();
-          await ratchet.init(
-            initiator,
-            sharedSecretBits,
-            session,
-            peerSessionPub,
-            pkt.sessionPub
-          );
+          let material, confirmationKey, confirmationContext;
+          try {
+            material = await deriveSessionMaterial(shared,
+              initiator ? localHello : verified.packet,
+              initiator ? verified.packet : localHello);
+            await ratchet.init(initiator, material.root, session, verified.peerSessionPub, verified.packet.sessionPub, material.context);
+            confirmationKey = await importConfirmationKey(material.confirmationKey);
+            confirmationContext = material.context.slice();
+          } catch (err) {
+            ratchet.destroy();
+            throw err;
+          } finally {
+            shared.fill(0);
+            material?.root.fill(0);
+            material?.confirmationKey.fill(0);
+            material?.context.fill(0);
+          }
           if (!isActive()) { ratchet.destroy(); return; }
           const myFP = await fingerprint(identityRef.current.publicKeyRaw);
-          const theirFP = await fingerprint(peerIdentityPubRaw);
+          const theirFP = await fingerprint(verified.peerIdentityPubRaw);
           if (!isActive()) { ratchet.destroy(); return; }
           state.ratchet = ratchet;
+          state.confirmationKey = confirmationKey;
+          state.confirmationContext = confirmationContext;
           state.handshakeAccepted = true;
           setRatchetEpoch(ratchet.ratchetCount);
 
           state.peerFingerprint = theirFP;
           setFingerprintStr(`${myFP} ↔ ${theirFP}`);
 
-          // An invite is only a claimed contact. Only a separately verified
-          // fingerprint pin can authenticate a connection.
-          if (!initiator) await sendHandshake(conn, state, pkt.nonce);
+          // Reply and send role-bound key confirmation before unlocking trust.
+          if (!initiator) conn.send(localHello);
           if (!isActive()) return;
-          state.trustReady = true;
-          trustedRef.current = loadTrustedStore();
-          const decision = peerTrustState(trustedRef.current, conn.peer, theirFP);
-          trustRef.current = decision;
-          statusRef.current = decision === "verified" ? "secure" : "verification_required";
-          setTrust(decision);
-          setStatus(statusRef.current);
-          if (decision === "verified") {
-            const queued = queuedPacketsRef.current.splice(0);
-            await Promise.all(queued.map(processInboundRatchetPacket));
+          const confirmation = await createKeyConfirmation(confirmationKey, confirmationContext,
+            initiator ? "initiator" : "responder");
+          if (!isActive()) return;
+          conn.send(confirmation);
+          if (!isActive()) return;
+          state.confirmationReady = true;
+          if (state.pendingConfirmation) {
+            const pending = state.pendingConfirmation;
+            state.pendingConfirmation = null;
+            await finishConfirmation(pending);
           }
         }
 
-        if (pkt.type === "ratchet_msg" || pkt.type === "msg") {
+        if (pkt.type === "key_confirm") {
+          if (!state.handshakeInProgress || state.confirming || state.trustReady) throw new Error("Unexpected key confirmation");
+          if (!state.confirmationReady) {
+            if (state.pendingConfirmation) throw new Error("Duplicate key confirmation");
+            state.pendingConfirmation = pkt;
+            return;
+          }
+          await finishConfirmation(pkt);
+        }
+
+        if (pkt.type === "ratchet_msg") {
           if (!state.ratchet || !state.handshakeAccepted) return;
 
           if (trustRef.current !== "verified" || statusRef.current !== "secure") {
@@ -694,11 +608,14 @@ export default function SecureChat({ user, onRename } = {}) {
 
     try {
       await ready;
-      if (isActive() && initiator) await sendHandshake(conn, state);
+      if (isActive() && initiator) {
+        const hello = await prepareHandshake(conn, state);
+        if (isActive()) conn.send(hello);
+      }
     } catch {
       if (isActive()) cleanupAndReset(conn, "Could not initialize handshake");
     }
-  }, [cleanupAndReset, processInboundRatchetPacket, sendHandshake]);
+  }, [cleanupAndReset, processInboundRatchetPacket, prepareHandshake]);
 
   /* ===== INITIALIZATION ===== */
   useEffect(() => {
@@ -846,7 +763,9 @@ export default function SecureChat({ user, onRename } = {}) {
     statusRef.current = "connecting";
 
     const conn = peer.connect(target, { reliable: true });
+    const previousPending = pendingConnRef.current;
     pendingConnRef.current = conn;
+    if (previousPending && previousPending !== conn) previousPending.close();
 
     const failConnect = (message) => {
       clearTimeout(connectTimeout);
@@ -870,6 +789,9 @@ export default function SecureChat({ user, onRename } = {}) {
 
     conn.on("open", () => {
       clearTimeout(connectTimeout);
+      if (pendingConnRef.current !== conn) { conn.close(); return; }
+      pendingConnRef.current = null;
+      if (connRef.current && connRef.current.open) { conn.close(); return; }
       setupConn(conn, true);
     });
     conn.on("error", (err) => {
