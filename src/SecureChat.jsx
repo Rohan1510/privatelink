@@ -2,8 +2,11 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { Peer } from "peerjs";
 import { loadOrCreateIdentity } from "./identity";
 import { generateDHKeyPair, computeDHSecret, DoubleRatchetSession } from "./ratchet";
+import { createSignedHandshake, verifySignedHandshake, deriveSessionMaterial, importConfirmationKey, createKeyConfirmation, verifyKeyConfirmation, HANDSHAKE_MAX_AGE_MS, PROTOCOL_VERSION } from "./handshake";
+import { sendSessionEnvelope, receiveSessionEnvelope } from "./sessionTransport";
 import { loadTrustedStore, saveTrustedStore, peerTrustState, verifyPeerFingerprint, revokePeerPin } from "./trustStore";
-import { PEER_CONFIG } from "./peerConfig";
+import { loadRelayConfig, getRoutingId, createRoutingId } from "./peerConfig";
+import { isRelayConnection, TURN_REFRESH_MARGIN_MS } from "./relayPolicy";
 import {
   MAX_FILE_SIZE_BYTES,
   FILE_CHUNK_SIZE,
@@ -17,7 +20,6 @@ import {
 } from "./fileTransfer";
 import AlfaRomeoUI from "./AlfaRomeoUI";
 import {
-  getDeterministicPeerId,
   getFriends,
   saveFriend,
   removeFriend,
@@ -30,10 +32,10 @@ import {
 /* ========================================================================= */
 
 const MAX_PACKET_SIZE_BYTES = 64 * 1024; // 64 KB
-const HANDSHAKE_MAX_AGE_MS = 60_000;      // 60 seconds
 const MAX_NONCES = 1000;
 const MAX_MESSAGE_LENGTH = 8192;          // 8 KB text per message
 const MAX_UNVERIFIED_PACKETS = 32;
+const HANDSHAKE_TIMEOUT_MS = 20_000;
 
 // Timestamped sliding window nonce eviction map
 const seenHandshakeNonces = new Map();
@@ -45,21 +47,9 @@ function evictOldNonces() {
       seenHandshakeNonces.delete(nonce);
     }
   }
-  if (seenHandshakeNonces.size > MAX_NONCES) {
+  if (seenHandshakeNonces.size >= MAX_NONCES) {
     const oldestKey = seenHandshakeNonces.keys().next().value;
     if (oldestKey) seenHandshakeNonces.delete(oldestKey);
-  }
-}
-
-const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
-const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
-
-function isValidBase64String(str, minLen = 1, maxLen = 8192) {
-  if (typeof str !== "string" || str.length < minLen || str.length > maxLen) return false;
-  try {
-    return btoa(atob(str)) === str;
-  } catch {
-    return false;
   }
 }
 
@@ -88,20 +78,6 @@ async function fingerprint(pubKeyRaw) {
   return hex.toUpperCase().match(/.{1,4}/g).slice(0, 8).join(" ");
 }
 
-function handshakePayload(pkt) {
-  return new TextEncoder().encode(
-    JSON.stringify({
-      v: 1,
-      from: pkt.from,
-      to: pkt.to,
-      sessionPub: pkt.sessionPub,
-      nonce: pkt.nonce,
-      replyTo: pkt.replyTo || "",
-      timestamp: pkt.timestamp,
-    })
-  );
-}
-
 /* ========================================================================= */
 /* === MAIN COMPONENT ====================================================== */
 /* ========================================================================= */
@@ -121,7 +97,7 @@ export default function SecureChat({ user, onRename } = {}) {
   const [peerNotice, setPeerNotice] = useState("");
 
   const myIdRef = useRef("");
-  const idFallbackRef = useRef(false);
+  const relayExpiryRef = useRef(0);
   const peerRef = useRef(null);
   const connRef = useRef(null);
   const pendingConnRef = useRef(null);
@@ -129,7 +105,6 @@ export default function SecureChat({ user, onRename } = {}) {
   const sessionRef = useRef({});
   const trustedRef = useRef(loadTrustedStore());
   const queuedPacketsRef = useRef([]);
-  const failedDecryptionsRef = useRef(0);
   const trustRef = useRef("unverified");
   const statusRef = useRef("disconnected");
   const outgoingFilesRef = useRef(new Map());
@@ -172,6 +147,7 @@ export default function SecureChat({ user, onRename } = {}) {
 
     console.warn("[SecureChat] connection reset:", reason);
 
+    clearTimeout(sessionRef.current?.handshakeTimer);
     if (sessionRef.current?.ratchet) {
       try {
         sessionRef.current.ratchet.destroy();
@@ -181,16 +157,18 @@ export default function SecureChat({ user, onRename } = {}) {
     }
 
     const closingConn = connRef.current;
+    const pending = pendingConnRef.current;
+    pendingConnRef.current = null;
     connRef.current = null;
     sessionRef.current = {};
     try {
       closingConn?.close();
+      if (pending && pending !== closingConn) pending.close();
     } catch (err) {
       console.warn("Connection close warning:", err);
     }
 
     queuedPacketsRef.current = [];
-    failedDecryptionsRef.current = 0;
     outgoingFilesRef.current.clear();
     incomingFilesRef.current.forEach(releaseIncomingFile);
     incomingFilesRef.current.clear();
@@ -209,76 +187,41 @@ export default function SecureChat({ user, onRename } = {}) {
   }, []);
 
   /* ===== SEND HANDSHAKE ===== */
-  const sendHandshake = useCallback(async (conn, state, replyTo = "") => {
+  const prepareHandshake = useCallback(async (conn, state, replyTo = "") => {
     const identity = identityRef.current;
-    const session = state.session;
     const isActive = () => connRef.current === conn && sessionRef.current === state;
-    if (!isActive() || !identity || !session) throw new Error("Handshake unavailable");
-
-    const sessionPubRaw = await crypto.subtle.exportKey(
-      "raw",
-      session.publicKey
-    );
-
-    const nonce = crypto.getRandomValues(new Uint8Array(16));
-    const nonceB64 = b64(nonce);
-    const timestamp = Date.now();
-    const currentMyId = myIdRef.current || peerRef.current?.id;
-
-    const unsignedPacket = {
-      v: 1,
-      from: currentMyId,
-      to: conn.peer,
-      sessionPub: b64(sessionPubRaw),
-      nonce: nonceB64,
-      replyTo,
-      timestamp,
-    };
-
-    const sig = await crypto.subtle.sign(
-      { name: "ECDSA", hash: "SHA-256" },
-      identity.privateKey,
-      handshakePayload(unsignedPacket)
-    );
-
-    if (!isActive()) throw new Error("Handshake session changed");
-    if (!replyTo) state.localNonce = nonceB64;
-
-    conn.send({
-      type: "handshake",
-      ...unsignedPacket,
-      identityPub: b64(identity.publicKeyRaw),
-      sig: b64(sig),
+    if (!isActive() || !identity || !state.session) throw new Error("Handshake unavailable");
+    const packet = await createSignedHandshake({
+      from: myIdRef.current || peerRef.current?.id, to: conn.peer,
+      identity, sessionPublicKey: state.session.publicKey, replyTo,
     });
+    if (!isActive()) throw new Error("Handshake session changed");
+    state.localHandshake = packet;
+    return packet;
   }, []);
 
   /* ===== PROCESS INBOUND RATCHET PACKET ===== */
   async function sendSecureEnvelope(envelope) {
-    const session = sessionRef.current;
+    const state = sessionRef.current;
     const conn = connRef.current;
-    if (trustRef.current !== "verified" || statusRef.current !== "secure" || !session.ratchet || !conn?.open) {
+    const isCurrent = () => sessionRef.current === state && connRef.current === conn;
+    const isActive = () => isCurrent() && !!conn?.open && isRelayConnection(conn) && Date.now() + TURN_REFRESH_MARGIN_MS < relayExpiryRef.current && trustRef.current === "verified" && statusRef.current === "secure";
+    if (!isActive() || !state.ratchet) {
+      if (conn && isCurrent()) cleanupAndReset(conn, "Private relay or secure connection unavailable");
       throw new Error("Secure connection is not available");
     }
-    const assertConnected = () => {
-      if (sessionRef.current !== session || connRef.current !== conn || !conn.open || trustRef.current !== "verified" || statusRef.current !== "secure") {
-        throw new Error("Secure connection is not available");
-      }
-    };
-    // File offers, acceptances, and cancellations share the chat packet order.
-    const sendPacket = (session.packetQueue ?? Promise.resolve()).then(async () => {
-      assertConnected();
-      const pkt = await session.ratchet.encrypt(JSON.stringify(envelope));
-      assertConnected();
-      conn.send(pkt);
-      setRatchetEpoch(session.ratchet.ratchetCount);
-    });
-    session.packetQueue = sendPacket.catch(() => {});
-    await sendPacket;
+    try {
+      await sendSessionEnvelope(state, conn, isActive, envelope);
+      if (isActive()) setRatchetEpoch(state.ratchet.ratchetCount);
+    } catch (err) {
+      if (isCurrent()) cleanupAndReset(conn, "Encrypted send failed; reconnect required");
+      throw err;
+    }
   }
 
   const startOutboundFileTransfer = useCallback((transferId) => {
     const transfer = outgoingFilesRef.current.get(transferId);
-    if (!transfer || transfer.started || !peerRef.current || !connRef.current || !connRef.current.peer) return;
+    if (!transfer || transfer.started || !peerRef.current || !connRef.current || !connRef.current.peer || Date.now() + TURN_REFRESH_MARGIN_MS >= relayExpiryRef.current) return;
     transfer.started = true;
     updateTransfer(transferId, { status: "connecting" });
 
@@ -317,6 +260,7 @@ export default function SecureChat({ user, onRename } = {}) {
 
     fileConn.on("open", async () => {
       clearTimeout(connectTimeout);
+      if (!isRelayConnection(fileConn) || Date.now() + TURN_REFRESH_MARGIN_MS >= relayExpiryRef.current) { fail("Private relay required"); return; }
       try {
         fileConn.send({ type: "file_auth", transferId, token: transfer.token });
         fileConn.send({ type: "file_start", transferId, totalChunks: transfer.totalChunks, size: transfer.file.size });
@@ -327,12 +271,14 @@ export default function SecureChat({ user, onRename } = {}) {
           const plaintext = await transfer.file.slice(start, Math.min(start + FILE_CHUNK_SIZE, transfer.file.size)).arrayBuffer();
           const { iv, ciphertext } = await encryptFileChunk(transfer.key, plaintext, fileAAD(transferId, index, transfer.totalChunks));
           if (outgoingFilesRef.current.get(transferId) !== transfer) return;
+          if (Date.now() + TURN_REFRESH_MARGIN_MS >= relayExpiryRef.current || !isRelayConnection(fileConn)) { fail("Private relay expired"); return; }
           fileConn.send({ type: "file_chunk", transferId, index, iv, ciphertext });
           if (!fileConn.open) return;
           updateTransfer(transferId, { progress: Math.round(((index + 1) / transfer.totalChunks) * 100) });
         }
         await waitForWritableBuffer(fileConn.dataChannel);
         if (outgoingFilesRef.current.get(transferId) !== transfer) return;
+        if (!isRelayConnection(fileConn) || Date.now() + TURN_REFRESH_MARGIN_MS >= relayExpiryRef.current) { fail("Private relay expired"); return; }
         fileConn.send({ type: "file_end", transferId });
         if (!fileConn.open) return;
         outgoingFilesRef.current.delete(transferId);
@@ -352,7 +298,12 @@ export default function SecureChat({ user, onRename } = {}) {
       return;
     }
     fileConnectionsRef.current.set(transferId, fileConn);
-    fileConn.on("open", () => clearTimeout(transfer.connectTimeout));
+    fileConn.on("open", () => {
+      clearTimeout(transfer.connectTimeout);
+      if (!isRelayConnection(fileConn) || Date.now() + TURN_REFRESH_MARGIN_MS >= relayExpiryRef.current) {
+        stopFileTransfer(transferId, { status: "failed", error: "Private relay required" });
+      }
+    });
     const isActive = () => incomingFilesRef.current.get(transferId) === transfer;
     const fail = (error) => {
       if (isActive()) stopFileTransfer(transferId, { status: "failed", error });
@@ -365,6 +316,7 @@ export default function SecureChat({ user, onRename } = {}) {
     fileConn.on("data", (packet) => {
       transfer.writeQueue = transfer.writeQueue.then(async () => {
         if (!isActive()) return;
+        if (!isRelayConnection(fileConn) || Date.now() + TURN_REFRESH_MARGIN_MS >= relayExpiryRef.current) throw new Error("Private relay required");
         if (!packet || typeof packet !== "object" || packet.transferId !== transferId) throw new Error("Invalid file packet");
         if (packet.type === "file_auth") {
           if (packet.token !== transfer.token) throw new Error("File authentication failed");
@@ -483,32 +435,16 @@ export default function SecureChat({ user, onRename } = {}) {
   }, [startOutboundFileTransfer, stopFileTransfer]);
 
   const processInboundRatchetPacket = useCallback((pkt) => {
-    const session = sessionRef.current;
-    const readPacket = (session.packetQueue ?? Promise.resolve()).then(async () => {
-      if (sessionRef.current !== session || trustRef.current !== "verified" || statusRef.current !== "secure") return;
-      try {
-        const text = await session.ratchet.decrypt(pkt);
-        if (sessionRef.current !== session) return;
-        if (typeof text === "string" && text.length <= MAX_MESSAGE_LENGTH * 2) {
-          setRatchetEpoch(session.ratchet.ratchetCount);
-          try {
-            handleInboundEnvelope(JSON.parse(text));
-          } catch {
-            // Backward-compatible rendering for messages created before typed envelopes.
-            setMessages((m) => [...m, { from: "peer", text }]);
-          }
-        }
-      } catch (err) {
-        if (sessionRef.current !== session) return;
-        console.error("Failed to decrypt ratchet message:", err);
-        failedDecryptionsRef.current++;
-        if (failedDecryptionsRef.current > 10) {
-          cleanupAndReset(connRef.current, "Too many decryption failures");
-        }
-      }
+    const state = sessionRef.current;
+    const conn = connRef.current;
+    const isCurrent = () => sessionRef.current === state && connRef.current === conn;
+    const isActive = () => isCurrent() && !!conn?.open && isRelayConnection(conn) && Date.now() + TURN_REFRESH_MARGIN_MS < relayExpiryRef.current && trustRef.current === "verified" && statusRef.current === "secure";
+    return receiveSessionEnvelope(state, isActive, pkt, (envelope) => {
+      setRatchetEpoch(state.ratchet.ratchetCount);
+      handleInboundEnvelope(envelope);
+    }).catch(() => {
+      if (isCurrent()) cleanupAndReset(conn, "Encrypted packet authentication or processing failed; reconnect required");
     });
-    session.packetQueue = readPacket;
-    return readPacket;
   }, [cleanupAndReset, handleInboundEnvelope]);
 
   /* ===== CONNECTION & HANDSHAKE MANAGEMENT ===== */
@@ -524,17 +460,44 @@ export default function SecureChat({ user, onRename } = {}) {
     setTrust("unverified");
     trustRef.current = "unverified";
     queuedPacketsRef.current = [];
-    failedDecryptionsRef.current = 0;
 
-    const state = { session: null, localNonce: null, handshakeAccepted: false, handshakeInProgress: false, trustReady: false };
+    const state = { session: null, localHandshake: null, handshakeAccepted: false, handshakeInProgress: false, trustReady: false, confirmationReady: false, confirming: false, pendingConfirmation: null };
     sessionRef.current = state;
     const isActive = () => connRef.current === conn && sessionRef.current === state;
+    state.handshakeTimer = setTimeout(() => { if (isActive()) cleanupAndReset(conn, "Authenticated handshake timed out"); }, HANDSHAKE_TIMEOUT_MS);
     const ready = generateDHKeyPair().then((session) => { state.session = session; return session; });
     conn.on("close", () => { if (isActive()) cleanupAndReset(conn, "Connection closed"); });
     conn.on("error", () => { if (isActive()) cleanupAndReset(conn, "Connection error"); });
 
+    const finishConfirmation = async (packet) => {
+      if (!isActive()) return;
+      if (state.confirming || state.trustReady || !state.confirmationReady) throw new Error("Unexpected key confirmation");
+      state.confirming = true;
+      await verifyKeyConfirmation(packet, state.confirmationKey, state.confirmationContext,
+        initiator ? "responder" : "initiator");
+      if (!isActive()) return;
+      state.confirmationKey = null;
+      state.confirmationContext = null;
+      clearTimeout(state.handshakeTimer);
+      state.trustReady = true;
+      trustedRef.current = loadTrustedStore();
+      const decision = peerTrustState(trustedRef.current, conn.peer, state.peerFingerprint);
+      trustRef.current = decision;
+      statusRef.current = decision === "verified" ? "secure" : "verification_required";
+      setTrust(decision);
+      setStatus(statusRef.current);
+      if (decision === "verified") {
+        const queued = queuedPacketsRef.current.splice(0);
+        await Promise.all(queued.map(processInboundRatchetPacket));
+      }
+    };
+
     conn.on("data", async (pkt) => {
       if (!isActive()) return;
+      if (!isRelayConnection(conn) || Date.now() + TURN_REFRESH_MARGIN_MS >= relayExpiryRef.current) {
+        cleanupAndReset(conn, "Private relay configuration rejected");
+        return;
+      }
       try {
         if (!pkt || typeof pkt !== "object" || Array.isArray(pkt)) {
           return;
@@ -563,114 +526,81 @@ export default function SecureChat({ user, onRename } = {}) {
           evictOldNonces();
 
           const currentMyId = myIdRef.current || peerRef.current?.id;
-
-          if (
-            pkt.v !== 1 ||
-            pkt.from !== conn.peer ||
-            !currentMyId ||
-            pkt.to !== currentMyId ||
-            !isValidBase64String(pkt.nonce, 1, 256) ||
-            !isValidBase64String(pkt.sessionPub, 1, 1024) ||
-            !isValidBase64String(pkt.identityPub, 1, 1024) ||
-            !isValidBase64String(pkt.sig, 1, 1024) ||
-            !Number.isSafeInteger(pkt.timestamp) ||
-            Math.abs(Date.now() - pkt.timestamp) > HANDSHAKE_MAX_AGE_MS ||
-            seenHandshakeNonces.has(pkt.nonce) ||
-            (initiator && pkt.replyTo !== state.localNonce) ||
-            (!initiator && pkt.replyTo)
-          ) {
-            alert("Handshake rejected (invalid signature, expired timestamp, or target mismatch)");
-            cleanupAndReset(conn, "Rejected invalid handshake");
+          if (pkt.v !== PROTOCOL_VERSION) {
+            alert("Incompatible PrivateLink protocol. Refresh both clients and reconnect.");
+            cleanupAndReset(conn, "Protocol version rejected");
             return;
           }
-
-          let peerIdentityPubRaw, peerSessionPubRaw, peerIdentityPub, peerSessionPub;
-
-          try {
-            peerIdentityPubRaw = unb64(pkt.identityPub);
-            peerSessionPubRaw = unb64(pkt.sessionPub);
-
-            peerIdentityPub = await crypto.subtle.importKey(
-              "raw",
-              peerIdentityPubRaw,
-              { name: "ECDSA", namedCurve: "P-256" },
-              true,
-              ["verify"]
-            );
-
-            peerSessionPub = await crypto.subtle.importKey(
-              "raw",
-              peerSessionPubRaw,
-              { name: "ECDH", namedCurve: "P-256" },
-              true,
-              []
-            );
-          } catch (err) {
-            if (isActive()) {
-              console.error("Failed to import key from handshake packet:", err);
-              cleanupAndReset(conn, "Invalid key format in handshake");
-            }
-            return;
-          }
-
-          const valid = await crypto.subtle.verify(
-            { name: "ECDSA", hash: "SHA-256" },
-            peerIdentityPub,
-            unb64(pkt.sig),
-            handshakePayload(pkt)
-          );
-
+          const expectedReply = initiator ? state.localHandshake?.nonce : "";
+          if (typeof expectedReply !== "string" || seenHandshakeNonces.has(pkt.nonce)) throw new Error("Unexpected or replayed handshake");
+          const verified = await verifySignedHandshake(pkt, { from: conn.peer, to: currentMyId, replyTo: expectedReply });
           if (!isActive()) return;
-          if (!valid || seenHandshakeNonces.has(pkt.nonce)) {
-            alert("🚨 Identity signature verification failed");
-            cleanupAndReset(conn, "Invalid identity signature");
-            return;
-          }
+          if (seenHandshakeNonces.has(verified.packet.nonce)) throw new Error("Replayed handshake");
+          evictOldNonces();
+          seenHandshakeNonces.set(verified.packet.nonce, Date.now());
 
-          seenHandshakeNonces.set(pkt.nonce, Date.now());
-
-          const sharedSecretBits = await computeDHSecret(
-            session.privateKey,
-            peerSessionPub
-          );
-
+          // Both signed messages bind the fresh ECDH exchange to this session.
+          const localHello = initiator ? state.localHandshake : await prepareHandshake(conn, state, verified.packet.nonce);
+          if (!isActive()) return;
+          const shared = await computeDHSecret(session.privateKey, verified.peerSessionPub);
           const ratchet = new DoubleRatchetSession();
-          await ratchet.init(
-            initiator,
-            sharedSecretBits,
-            session,
-            peerSessionPub,
-            pkt.sessionPub
-          );
+          let material, confirmationKey, confirmationContext;
+          try {
+            material = await deriveSessionMaterial(shared,
+              initiator ? localHello : verified.packet,
+              initiator ? verified.packet : localHello);
+            await ratchet.init(initiator, material.root, session, verified.peerSessionPub, verified.packet.sessionPub, material.context);
+            confirmationKey = await importConfirmationKey(material.confirmationKey);
+            confirmationContext = material.context.slice();
+          } catch (err) {
+            ratchet.destroy();
+            throw err;
+          } finally {
+            shared.fill(0);
+            material?.root.fill(0);
+            material?.confirmationKey.fill(0);
+            material?.context.fill(0);
+          }
           if (!isActive()) { ratchet.destroy(); return; }
           const myFP = await fingerprint(identityRef.current.publicKeyRaw);
-          const theirFP = await fingerprint(peerIdentityPubRaw);
+          const theirFP = await fingerprint(verified.peerIdentityPubRaw);
           if (!isActive()) { ratchet.destroy(); return; }
           state.ratchet = ratchet;
+          state.confirmationKey = confirmationKey;
+          state.confirmationContext = confirmationContext;
           state.handshakeAccepted = true;
           setRatchetEpoch(ratchet.ratchetCount);
 
           state.peerFingerprint = theirFP;
           setFingerprintStr(`${myFP} ↔ ${theirFP}`);
 
-          // An invite is only a claimed contact. Only a separately verified
-          // fingerprint pin can authenticate a connection.
-          if (!initiator) await sendHandshake(conn, state, pkt.nonce);
+          // Reply and send role-bound key confirmation before unlocking trust.
+          if (!initiator) conn.send(localHello);
           if (!isActive()) return;
-          state.trustReady = true;
-          trustedRef.current = loadTrustedStore();
-          const decision = peerTrustState(trustedRef.current, conn.peer, theirFP);
-          trustRef.current = decision;
-          statusRef.current = decision === "verified" ? "secure" : "verification_required";
-          setTrust(decision);
-          setStatus(statusRef.current);
-          if (decision === "verified") {
-            const queued = queuedPacketsRef.current.splice(0);
-            await Promise.all(queued.map(processInboundRatchetPacket));
+          const confirmation = await createKeyConfirmation(confirmationKey, confirmationContext,
+            initiator ? "initiator" : "responder");
+          if (!isActive()) return;
+          conn.send(confirmation);
+          if (!isActive()) return;
+          state.confirmationReady = true;
+          if (state.pendingConfirmation) {
+            const pending = state.pendingConfirmation;
+            state.pendingConfirmation = null;
+            await finishConfirmation(pending);
           }
         }
 
-        if (pkt.type === "ratchet_msg" || pkt.type === "msg") {
+        if (pkt.type === "key_confirm") {
+          if (!state.handshakeInProgress || state.confirming || state.trustReady) throw new Error("Unexpected key confirmation");
+          if (!state.confirmationReady) {
+            if (state.pendingConfirmation) throw new Error("Duplicate key confirmation");
+            state.pendingConfirmation = pkt;
+            return;
+          }
+          await finishConfirmation(pkt);
+        }
+
+        if (pkt.type === "ratchet_msg") {
           if (!state.ratchet || !state.handshakeAccepted) return;
 
           if (trustRef.current !== "verified" || statusRef.current !== "secure") {
@@ -694,11 +624,18 @@ export default function SecureChat({ user, onRename } = {}) {
 
     try {
       await ready;
-      if (isActive() && initiator) await sendHandshake(conn, state);
+      if (isActive() && initiator) {
+        if (!isRelayConnection(conn) || Date.now() + TURN_REFRESH_MARGIN_MS >= relayExpiryRef.current) {
+          cleanupAndReset(conn, "Private relay configuration rejected");
+          return;
+        }
+        const hello = await prepareHandshake(conn, state);
+        if (isActive()) conn.send(hello);
+      }
     } catch {
       if (isActive()) cleanupAndReset(conn, "Could not initialize handshake");
     }
-  }, [cleanupAndReset, processInboundRatchetPacket, sendHandshake]);
+  }, [cleanupAndReset, processInboundRatchetPacket, prepareHandshake]);
 
   /* ===== INITIALIZATION ===== */
   useEffect(() => {
@@ -719,101 +656,134 @@ export default function SecureChat({ user, onRename } = {}) {
 
   useEffect(() => {
     let peerInst = null;
-    idFallbackRef.current = false;
+    let cancelled = false;
+    let expiryTimer = null;
+    let routingId;
+    let generation = 0;
+    const controller = new AbortController();
+
+    const clearPeer = () => {
+      clearTimeout(expiryTimer);
+      relayExpiryRef.current = 0;
+      const oldPeer = peerInst;
+      peerInst = null;
+      if (peerRef.current === oldPeer) peerRef.current = null;
+      if (oldPeer) oldPeer.destroy();
+      myIdRef.current = "";
+      setMyId("");
+    };
+
+    function initPeer(relay, id, temporary = false) {
+      if (cancelled || Date.now() + TURN_REFRESH_MARGIN_MS >= relay.expiresAt) return;
+      let peer;
+      try {
+        // Every initialization uses the same validated relay-only options.
+        peer = new Peer(id, relay.options);
+      } catch {
+        clearPeer();
+        setPeerNotice("Private relay initialization failed. Reload to retry.");
+        return;
+      }
+      peerInst = peer;
+      peerRef.current = peer;
+      const current = () => !cancelled && peerInst === peer;
+      peer.on("open", (id) => {
+        if (!current()) return;
+        myIdRef.current = id;
+        setMyId(id);
+        if (!temporary) setPeerNotice("");
+      });
+      peer.on("error", (err) => {
+        if (!current()) return;
+        if (err?.type === "unavailable-id" && !myIdRef.current && !temporary) {
+          // Random unrelated temporary address; never derive from the stable ID.
+          routingId = createRoutingId();
+          peerInst = null;
+          peerRef.current = null;
+          peer.destroy();
+          setPeerNotice("Temporary connection ID for this tab. Share a new invite.");
+          initPeer(relay, routingId, true);
+          return;
+        }
+        if (err?.type === "peer-unavailable" && statusRef.current === "connecting") {
+          cleanupAndReset(null, "Peer unavailable");
+          setPeerNotice("The contact is not reachable. Check their current invite.");
+          return;
+        }
+        if (!myIdRef.current) {
+          cleanupAndReset(null, "Relay initialization failed");
+          clearPeer();
+          setPeerNotice("Private relay unavailable. Direct connections are disabled. Reload to retry.");
+        } else {
+          setPeerNotice("Relay or signaling connection interrupted. Reconnect when available.");
+        }
+      });
+      peer.on("connection", (conn) => {
+        if (!current() || Date.now() + TURN_REFRESH_MARGIN_MS >= relayExpiryRef.current) {
+          conn.close();
+          return;
+        }
+        if (conn.label?.startsWith("file:")) {
+          handleFileConnection(conn);
+          return;
+        }
+        if (connRef.current?.open && connRef.current.peer !== conn.peer) {
+          conn.close();
+          return;
+        }
+        setupConn(conn, false);
+      });
+    }
+
+    async function renewRelay() {
+      const request = ++generation;
+      if (cancelled) return;
+      if (peerInst) {
+        cleanupAndReset(null, "Relay credentials rotating");
+        clearPeer();
+      }
+      setPeerNotice("Obtaining a private relay…");
+      try {
+        const relay = await loadRelayConfig({ signal: controller.signal });
+        if (cancelled || request !== generation) return;
+        relayExpiryRef.current = relay.expiresAt;
+        initPeer(relay, routingId);
+        if (peerInst) {
+          expiryTimer = setTimeout(() => { void renewRelay(); }, Math.max(0, relay.expiresAt - Date.now() - TURN_REFRESH_MARGIN_MS));
+        }
+      } catch {
+        if (cancelled || request !== generation) return;
+        clearPeer();
+        setPeerNotice("Private relay unavailable. Direct connections are disabled. Reload to retry.");
+      }
+    }
+
     (async () => {
       try {
         identityRef.current = await loadOrCreateIdentity();
-        const myFP = await fingerprint(identityRef.current.publicKeyRaw);
-        setRawMyFingerprint(myFP);
-      } catch (err) {
-        console.error("Identity load error:", err);
+        const fp = await fingerprint(identityRef.current.publicKeyRaw);
+        if (cancelled) return;
+        setRawMyFingerprint(fp);
+        routingId = getRoutingId();
+        await renewRelay();
+      } catch {
+        if (!cancelled) setPeerNotice("Could not initialize private identity or relay.");
       }
-
-      function initPeer(configToUse, idOverride) {
-        try {
-          const deterministicId = idOverride || getDeterministicPeerId(user?.userId);
-          const peer = deterministicId
-            ? (configToUse ? new Peer(deterministicId, configToUse) : new Peer(deterministicId))
-            : (configToUse ? new Peer(configToUse) : new Peer());
-
-          peer.on("open", (id) => {
-            setMyId(id);
-            myIdRef.current = id;
-          });
-
-          peer.on("error", (err) => {
-            console.error("PeerJS network error:", err);
-            if (err?.type === "unavailable-id") {
-              // The signaling server rejects a second concurrent holder of the
-              // same ID, which happens whenever this device already has the app
-              // open in another tab (same local identity => same derived ID).
-              // Fall back to a per-tab ID so this tab still gets a usable
-              // endpoint instead of being stuck with no Secure ID at all.
-              if (!myIdRef.current && !idFallbackRef.current) {
-                idFallbackRef.current = true;
-                const base = getDeterministicPeerId(user?.userId) || "pl";
-                const suffix = Math.random().toString(16).slice(2, 8);
-                console.warn("Stable Peer ID already in use; falling back to a per-tab ID.");
-                setPeerNotice(
-                  "This device already has PrivateLink open in another tab, so this tab is using a temporary Secure ID. Share the ID shown below for this session."
-                );
-                try {
-                  peer.destroy();
-                } catch (destroyErr) {
-                  console.warn("Peer cleanup before fallback failed:", destroyErr);
-                }
-                initPeer(configToUse, `${base}-${suffix}`);
-              }
-            } else if (err?.type === "peer-unavailable") {
-              // PeerJS reports an unknown/offline target on the Peer object,
-              // not on the DataConnection, so connect() never hears about it.
-              if (statusRef.current === "connecting") {
-                setStatus("disconnected");
-                statusRef.current = "disconnected";
-                alert("❌ That Secure ID is not online. Ask your friend to open PrivateLink and check the ID they shared.");
-              }
-            } else if (!myIdRef.current && configToUse) {
-              console.warn("Retrying PeerJS initialization with default options...");
-              initPeer(undefined);
-            }
-          });
-
-          peer.on("connection", (c) => {
-            if (c.label?.startsWith("file:")) {
-              handleFileConnection(c);
-              return;
-            }
-            if (connRef.current && connRef.current.open && connRef.current.peer !== c.peer) {
-              console.warn("Rejecting concurrent connection from:", c.peer);
-              c.close();
-              return;
-            }
-            setupConn(c, false);
-          });
-
-          peerRef.current = peer;
-          peerInst = peer;
-        } catch (err) {
-          console.error("Peer initialization error:", err);
-          if (!myIdRef.current && configToUse) {
-            initPeer(undefined);
-          }
-        }
-      }
-
-      initPeer(PEER_CONFIG);
     })();
 
     return () => {
-      try {
-        peerInst?.destroy();
-      } catch (err) {
-        console.warn("Peer cleanup error:", err);
+      cancelled = true;
+      generation++;
+      controller.abort();
+      clearTimeout(expiryTimer);
+      relayExpiryRef.current = 0;
+      if (peerInst && peerRef.current === peerInst) {
+        cleanupAndReset(null, "Peer closed");
+        peerRef.current = null;
+        peerInst.destroy();
       }
     };
-  }, [user?.userId, setupConn, handleFileConnection]);
-
-
+  }, [setupConn, handleFileConnection, cleanupAndReset]);
 
   /* ===== INITIATE OUTBOUND CONNECTION ===== */
   function connect(targetId) {
@@ -828,8 +798,8 @@ export default function SecureChat({ user, onRename } = {}) {
     }
 
     const peer = peerRef.current;
-    if (!peer || peer.destroyed || !myIdRef.current) {
-      alert("⏳ Your Secure ID is still initializing. Try again in a moment.");
+    if (!peer || peer.destroyed || !myIdRef.current || Date.now() + TURN_REFRESH_MARGIN_MS >= relayExpiryRef.current) {
+      alert("Private relay is not ready. No direct connection will be attempted.");
       return;
     }
     if (peer.disconnected) {
@@ -846,7 +816,9 @@ export default function SecureChat({ user, onRename } = {}) {
     statusRef.current = "connecting";
 
     const conn = peer.connect(target, { reliable: true });
+    const previousPending = pendingConnRef.current;
     pendingConnRef.current = conn;
+    if (previousPending && previousPending !== conn) previousPending.close();
 
     const failConnect = (message) => {
       clearTimeout(connectTimeout);
@@ -870,6 +842,9 @@ export default function SecureChat({ user, onRename } = {}) {
 
     conn.on("open", () => {
       clearTimeout(connectTimeout);
+      if (pendingConnRef.current !== conn) { conn.close(); return; }
+      pendingConnRef.current = null;
+      if (connRef.current && connRef.current.open) { conn.close(); return; }
       setupConn(conn, true);
     });
     conn.on("error", (err) => {
@@ -1038,6 +1013,10 @@ export default function SecureChat({ user, onRename } = {}) {
   }, [user?.userId, cleanupAndReset]);
 
   const handleAcceptInvite = useCallback((inviteFriend) => {
+    if (!myIdRef.current || inviteFriend.id === myIdRef.current) {
+      alert("Cannot add this invite. Wait for your private relay or use a contact’s invite.");
+      return;
+    }
     handleAddFriend(inviteFriend);
     setInboundInvite(null);
     if (typeof window !== "undefined" && window.location.hash.includes("invite=")) {
@@ -1052,9 +1031,7 @@ export default function SecureChat({ user, onRename } = {}) {
     }
   }, []);
 
-  const myInvite = (user && rawMyFingerprint)
-    ? generateInvitePayload(user, rawMyFingerprint)
-    : null;
+  const myInvite = myId ? generateInvitePayload(myId) : null;
 
   /* ===== RENDER UI ===== */
   return (

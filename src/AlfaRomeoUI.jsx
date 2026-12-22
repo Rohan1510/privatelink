@@ -90,6 +90,8 @@ function Sidebar({
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [showAddPanel, setShowAddPanel] = useState(false);
   const [inviteInput, setInviteInput] = useState("");
+  const [contactAlias, setContactAlias] = useState("");
+  const [incomingAlias, setIncomingAlias] = useState("");
   const [addError, setAddError] = useState("");
   const [addSuccess, setAddSuccess] = useState("");
   const [search, setSearch] = useState("");
@@ -146,9 +148,10 @@ function Sidebar({
       return;
     }
 
-    const saved = onAddFriend(parsed);
+    const saved = onAddFriend({ ...parsed, displayName: contactAlias });
     if (saved) {
-      setAddSuccess(`Added ${parsed.displayName}`);
+      setAddSuccess(`Added ${saved.displayName}`);
+      setContactAlias("");
       setInviteInput("");
       setTimeout(() => {
         setShowAddPanel(false);
@@ -172,7 +175,6 @@ function Sidebar({
     ? friends.filter(
         (f) =>
           f.displayName?.toLowerCase().includes(query) ||
-          f.email?.toLowerCase().includes(query) ||
           f.id.toLowerCase().includes(query)
       )
     : friends;
@@ -233,12 +235,12 @@ function Sidebar({
             </div>
           </div>
 
-          <label className="label-caps profile-id-label">YOUR SECURE ID</label>
+          <label className="label-caps profile-id-label">YOUR CONNECTION ID</label>
           <div className="profile-id-row">
             <div className="profile-id-box" title={myId}>
               {myId || <span className="shimmer-text">Initializing…</span>}
             </div>
-            <button onClick={copyMyId} className="icon-btn" disabled={!myId} title="Copy Secure ID">
+            <button onClick={copyMyId} className="icon-btn" disabled={!myId} title="Copy Connection ID">
               {copiedId ? <CheckCircle size={14} /> : <Copy size={14} />}
             </button>
           </div>
@@ -278,6 +280,7 @@ function Sidebar({
                 <UserPlus size={13} />
               </button>
             </div>
+            <input className="field w-full mt-2" aria-label="Local contact name" placeholder="Local name (optional)" maxLength={50} value={contactAlias} onChange={e => setContactAlias(e.target.value)} />
             {addError && <div className="error-alert mt-2"><AlertTriangle size={12} /> {addError}</div>}
             {addSuccess && <div className="success-alert mt-2"><CheckCircle size={12} /> {addSuccess}</div>}
           </form>
@@ -291,16 +294,17 @@ function Sidebar({
               <span className="inbound-invite-title">ALLY REQUEST</span>
             </div>
             <p className="inbound-invite-text">
-              <strong>{inboundInvite.displayName}</strong> sent you an encrypted contact card.
+              You received a routing address, not a verified identity. Choose a local name if you want.
             </p>
             <div className="inbound-invite-fp">
-              <Fingerprint size={12} /> {inboundInvite.fingerprint.slice(0, 19)}…
+              {inboundInvite.id}
             </div>
             <div className="inbound-invite-actions">
-              <button className="btn-accent btn-sm" onClick={() => onAcceptInvite(inboundInvite)}>
+              <input className="field w-full" aria-label="Local contact name" placeholder="Local name (optional)" maxLength={50} value={incomingAlias} onChange={e => setIncomingAlias(e.target.value)} />
+              <button className="btn-accent btn-sm" onClick={() => { onAcceptInvite({ ...inboundInvite, displayName: incomingAlias }); setIncomingAlias(""); }}>
                 <Check size={13} /> Accept
               </button>
-              <button className="btn-ghost btn-sm" onClick={onDismissInvite}>
+              <button className="btn-ghost btn-sm" onClick={() => { onDismissInvite(); setIncomingAlias(""); }}>
                 Dismiss
               </button>
             </div>
@@ -366,7 +370,7 @@ function Sidebar({
                       <div className="contact-meta">
                         <div className="contact-name-row">
                           <span className="contact-name">{friend.displayName}</span>
-                          <Shield size={10} className="contact-pinned" />
+
                         </div>
                         <div className="contact-sub">
                           {isLinking ? (
@@ -378,7 +382,7 @@ function Sidebar({
                               <span className="dot-live" /> In chat
                             </span>
                           ) : (
-                            friend.email || friend.id
+                            friend.id
                           )}
                         </div>
                       </div>
@@ -406,7 +410,7 @@ function Sidebar({
       {/* CONNECT BY ID */}
       <form className="sidebar-direct" onSubmit={connectDirect}>
         <label className="label-caps">
-          <Lock size={11} /> CONNECT BY SECURE ID
+          <Lock size={11} /> CONNECT BY CONNECTION ID
         </label>
         <div className="sidebar-direct-row">
           <input
