@@ -1,135 +1,54 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import {
-  getFriendsStorageKey,
-  getDeterministicPeerId,
-  isValidFriendRecord,
-  getFriends,
-  saveFriend,
-  removeFriend,
-  findFriendByPeerId,
-  findFriendByFingerprint,
-  generateInvitePayload,
-  parseInvitePayload,
-} from "./friendsStore.js";
+import { getFriendsStorageKey, getDeterministicPeerId, isValidFriendRecord, getFriends,
+  saveFriend, removeFriend, findFriendByPeerId, generateInvitePayload, parseInvitePayload } from "./friendsStore.js";
+const memory = new Map();
+globalThis.localStorage = { getItem: k => memory.get(k) ?? null, setItem: (k,v) => memory.set(k,String(v)), removeItem: k=>memory.delete(k) };
 
-// Mock localStorage for Node test runner
-const memoryStore = new Map();
-globalThis.localStorage = {
-  getItem: (key) => memoryStore.get(key) ?? null,
-  setItem: (key, val) => memoryStore.set(key, String(val)),
-  removeItem: (key) => memoryStore.delete(key),
-  clear: () => memoryStore.clear(),
-};
-
-const SAMPLE_FP = "ABCD E123 0123 4567 89AB CDEF 0123 4567";
-const SAMPLE_FP_2 = "FFFF 0000 1111 2222 3333 4444 5555 6666";
-
-test("getFriendsStorageKey produces safe scoped keys", () => {
-  assert.equal(getFriendsStorageKey("user-123_abc"), "privatelink_friends_user-123_abc");
+test("scoped contact keys and legacy ID helper remain compatible", () => {
   assert.equal(getFriendsStorageKey("user/with@bad#chars"), "privatelink_friends_userwithbadchars");
   assert.equal(getFriendsStorageKey(null), "privatelink_friends_anonymous");
-});
-
-test("getDeterministicPeerId creates pl- prefixed IDs", () => {
-  assert.equal(getDeterministicPeerId("us-east-1:12345-67890"), "pl-us-east-112345-67890");
-  assert.equal(getDeterministicPeerId(""), null);
+  assert.equal(getDeterministicPeerId("legacy-user"), "pl-legacy-user");
   assert.equal(getDeterministicPeerId(null), null);
 });
-
-test("isValidFriendRecord validates schema integrity", () => {
-  const valid = {
-    id: "pl-user1",
-    fingerprint: SAMPLE_FP,
-    email: "user1@example.com",
-    displayName: "User One",
-  };
-  assert.equal(isValidFriendRecord(valid), true);
-
-  // Invalid fingerprint
-  assert.equal(isValidFriendRecord({ ...valid, fingerprint: "bad-fingerprint" }), false);
-
-  // Missing ID
-  assert.equal(isValidFriendRecord({ ...valid, id: "" }), false);
-
-  // Invalid ID characters
-  assert.equal(isValidFriendRecord({ ...valid, id: "bad ID with spaces!" }), false);
+test("routing records do not require an unverified fingerprint", () => {
+  assert.equal(isValidFriendRecord({ id:"pl-user1" }),true);
+  assert.equal(isValidFriendRecord({id:"bad ID with spaces!"}),false);
+  assert.equal(isValidFriendRecord({id:""}),false);
+  assert.equal(isValidFriendRecord({id:"pl-user1",displayName:42}),false);
 });
-
-test("saveFriend, getFriends, and removeFriend perform scoped CRUD", () => {
-  memoryStore.clear();
-  const userId = "alice-account";
-
-  const friend1 = {
-    id: "pl-bob",
-    fingerprint: SAMPLE_FP,
-    email: "bob@example.com",
-    displayName: "Bob",
-  };
-
-  const friend2 = {
-    id: "pl-charlie",
-    fingerprint: SAMPLE_FP_2,
-    email: "charlie@example.com",
-    displayName: "Charlie",
-  };
-
-  // Save friend1
-  const saved1 = saveFriend(userId, friend1);
-  assert.ok(saved1);
-  assert.equal(saved1.id, "pl-bob");
-  assert.equal(saved1.fingerprint, SAMPLE_FP);
-
-  // Save friend2
-  saveFriend(userId, friend2);
-
-  // Retrieve
-  const friends = getFriends(userId);
-  assert.equal(friends.length, 2);
-  assert.equal(friends[0].id, "pl-charlie"); // Most recently added first
-  assert.equal(friends[1].id, "pl-bob");
-
-  // Multi-user isolation test
-  const otherUserFriends = getFriends("other-user-eve");
-  assert.equal(otherUserFriends.length, 0);
-
-  // Find helpers
-  assert.equal(findFriendByPeerId(userId, "pl-bob")?.displayName, "Bob");
-  assert.equal(findFriendByFingerprint(userId, SAMPLE_FP_2)?.displayName, "Charlie");
-
-  // Remove Charlie
-  const afterRemove = removeFriend(userId, "pl-charlie");
-  assert.equal(afterRemove.length, 1);
-  assert.equal(afterRemove[0].id, "pl-bob");
+test("local contact CRUD preserves aliases while stripping legacy metadata", () => {
+  memory.clear();
+  const user = "alice", other = "bob";
+  assert.deepEqual(saveFriend(user, {id:"pl-bob",displayName:"Bob",email:"bob@example.com",fingerprint:"old",userId:"account-id",addedAt:123}),{id:"pl-bob",displayName:"Bob"});
+  saveFriend(user,{id:"pl-charlie",displayName:"Charlie"});
+  assert.deepEqual(getFriends(user).map(f=>f.id),["pl-charlie","pl-bob"]);
+  assert.deepEqual(getFriends(other),[]);
+  assert.equal(findFriendByPeerId(user,"pl-bob").displayName,"Bob");
+  assert.equal(saveFriend(user,{id:"pl-bob"}).displayName,"Bob");
+  assert.deepEqual(removeFriend(user,"pl-charlie"),[{id:"pl-bob",displayName:"Bob"}]);
+  assert.ok(!memory.get(getFriendsStorageKey(user)).includes("@"));
 });
-
-test("generateInvitePayload and parseInvitePayload round-trip accurately", () => {
-  const user = {
-    userId: "stark-sub-1234",
-    email: "tony@stark.com",
-    displayName: "IronMan",
-  };
-
-  const invite = generateInvitePayload(user, SAMPLE_FP, "https://privatelink.network");
-  assert.ok(invite.token);
-  assert.ok(invite.url.startsWith("https://privatelink.network#invite="));
-
-  // Parse direct token
-  const parsedFromToken = parseInvitePayload(invite.token);
-  assert.ok(parsedFromToken);
-  assert.equal(parsedFromToken.id, "pl-stark-sub-1234");
-  assert.equal(parsedFromToken.email, "tony@stark.com");
-  assert.equal(parsedFromToken.displayName, "IronMan");
-  assert.equal(parsedFromToken.fingerprint, SAMPLE_FP);
-
-  // Parse full URL
-  const parsedFromUrl = parseInvitePayload(invite.url);
-  assert.ok(parsedFromUrl);
-  assert.equal(parsedFromUrl.id, "pl-stark-sub-1234");
-  assert.equal(parsedFromUrl.fingerprint, SAMPLE_FP);
-
-  // Reject tampered / invalid payload
-  assert.equal(parseInvitePayload("invalid-non-base64-string!"), null);
-  assert.equal(parseInvitePayload(""), null);
-  assert.equal(parseInvitePayload(null), null);
+test("legacy local contact storage is minimized when read", () => {
+  memory.clear();
+  memory.set(getFriendsStorageKey("alice"), JSON.stringify([{id:"pl-bob",displayName:"Bob",email:"private@example.com",uid:"private",fingerprint:"legacy",ts:1}]));
+  assert.deepEqual(getFriends("alice"),[{id:"pl-bob",displayName:"Bob"}]);
+  assert.deepEqual(JSON.parse(memory.get(getFriendsStorageKey("alice"))),[{id:"pl-bob",displayName:"Bob"}]);
+});
+test("new invite contains only the actual routing ID and version", () => {
+  const id="pl-temporary-routing-id";
+  const invite = generateInvitePayload(id,"https://privatelink.network");
+  assert.deepEqual(invite.payload,{v:2,id});
+  assert.deepEqual(JSON.parse(atob(invite.token.replaceAll("-","+").replaceAll("_","/"))),{v:2,id});
+  assert.deepEqual(parseInvitePayload(invite.token),{id});
+  assert.deepEqual(parseInvitePayload(invite.url),{id});
+});
+test("legacy invite is accepted only as a route and never copies private fields", () => {
+  const legacy=btoa(JSON.stringify({v:1,id:"pl-old",uid:"account",email:"private@example.com",name:"Person",fp:"old",ts:123}));
+  assert.deepEqual(parseInvitePayload(legacy),{id:"pl-old"});
+  assert.equal(parseInvitePayload(btoa(JSON.stringify({v:2,id:"pl-new",email:"not-allowed@example.com"}))),null);
+  assert.equal(parseInvitePayload("https://privatelink.network#invite=bad_data!"),null);
+  assert.equal(parseInvitePayload("A".repeat(3000)),null);
+  assert.equal(parseInvitePayload(""),null);
+  assert.equal(parseInvitePayload(null),null);
 });

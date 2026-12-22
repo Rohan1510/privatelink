@@ -2,7 +2,7 @@
 
 **Peer-to-peer encrypted messaging for two people.**
 
-PrivateLink is a browser-based research and portfolio project exploring real-time communication, applied cryptography and privacy-aware application design. It connects two online peers directly through WebRTC, encrypts chat messages at the application layer, and avoids a centralized message history database.
+PrivateLink is a browser-based research and portfolio project exploring real-time communication, applied cryptography and privacy-aware application design. It connects two online peers through relay-only WebRTC, encrypts chat messages at the application layer, and avoids a centralized message history database.
 
 > **Status: Experimental security prototype (not production-ready).**
 > PrivateLink is not an independently audited messenger. Do not use it for confidential, regulated or safety-critical communications. Its custom cryptographic protocol and deployment require further security hardening.
@@ -21,7 +21,7 @@ PrivateLink is a browser-based research and portfolio project exploring real-tim
 | Contacts | Persistent browser-local identities, editable display name, saved contacts and shareable invite links |
 | File transfer | Encrypted chunked file transfer, with receiver acceptance, cancellation, progress, and a 250 MiB per-file size limit |
 | Interface | React-based responsive chat interface with light and dark themes |
-| Storage | Device-local identity and contact metadata; message history kept in application memory, not a backend database |
+| Storage | Device-local identity and minimized contact aliases; message history kept in application memory, not a backend database |
 
 Both peers must be online. The project deliberately excludes group chat, bots, workspace administration, cloud accounts, offline delivery and multi-device synchronization.
 
@@ -32,12 +32,11 @@ flowchart LR
     A["Browser A"]
     B["Browser B"]
     S["PeerJS signaling"]
-    T["Optional TURN relay"]
+    T["Required TURN relay"]
     A <-->|"Connection setup"| S
     B <-->|"Connection setup"| S
-    A <-->|"Encrypted WebRTC data channel"| B
-    A -.->|"Relay when configured"| T
-    T -.-> B
+    A <-->|"Encrypted relay traffic"| T
+    T <-->|"Encrypted relay traffic"| B
 ```
 
 1. Each browser creates or loads its local identity key pair.
@@ -47,12 +46,12 @@ flowchart LR
 5. Chat and file-control messages use bounded session queues. The ratchet commits state only after successful authenticated processing; transport or authentication failure closes the session and requires a fresh handshake. Accepted files transfer over a separate channel in encrypted 16 KiB chunks, with integrity checks and a stream-to-disk option where the browser supports it.
 6. On disconnect, the app clears active session state and the displayed conversation.
 
-The signaling service is still infrastructure. Optional TURN relays carry traffic when configured. These services can observe connection metadata even though message encryption is intended to protect content. A peer routing ID is not proof of identity.
+The signaling service is still infrastructure. TLS TURN relays are required to carry traffic. These services can observe connection metadata even though message encryption is intended to protect content. A peer routing ID is not proof of identity.
 
 ## Technology
 
 - **Frontend:** React, Vite, Tailwind CSS, Lucide icons
-- **Transport:** PeerJS, WebRTC, STUN and optional TURN
+- **Transport:** PeerJS, WebRTC with mandatory TLS TURN
 - **Cryptography:** Browser Web Crypto API (ECDSA, ECDH, HKDF, HMAC, AES-GCM)
 - **Local identity and contacts:** IndexedDB and localStorage
 - **Quality checks:** Node.js test runner, ESLint, GitHub Actions, npm dependency audit
@@ -77,19 +76,16 @@ Open the development URL shown by Vite in two separate browser profiles. For tes
 
 Invites are encoded contact cards, not encrypted secrets or identity proofs. Avoid sharing them publicly if they contain information you want to keep private.
 
-### Relay configuration
+### Relay-only deployment (required)
 
-For controlled relay tests, the existing configuration reads the following Vite variables from a local environment file (see [.env.example](.env.example)):
+Every PeerJS instance uses `iceTransportPolicy: "relay"` with TLS TURN URLs and per-request credentials. Direct ICE/STUN fallback is disabled in development and production. If the credential issuer or relay is unavailable, the app stays offline.
 
-```dotenv
-VITE_TURN_URL=turns:turn.example.com:5349?transport=tcp
-VITE_TURN_USERNAME=replace-with-temporary-username
-VITE_TURN_CREDENTIAL=replace-with-temporary-credential
-```
+1. Provision a TLS-enabled TURN service (for example coturn with `use-auth-secret`, TLS certificates and a strong `static-auth-secret`). Configure TURN allocation/bandwidth quotas and deny unsafe relay destinations. Deploy edge rate limiting on `POST /api/turn-credentials` before enabling the public anonymous issuer: Origin validation is not bot authentication.
+2. Set `TURN_URLS`, `TURN_SHARED_SECRET`, `TURN_ALLOWED_ORIGIN` (the exact app origin), and `TURN_ISSUER_ENABLED=true` as **server-only** environment variables (see [.env.example](.env.example)). On Vercel set them in deployment settings; for local development use a gitignored `.env.local`. Never use `VITE_*` for secrets. The API issues random, expiring TURN usernames and coturn REST credentials with no contact or message data; responses are not cacheable.
+3. Credentials are valid for one hour and rotate a minute before expiry; active sessions close and reconnect with a fresh relay. For local `npm run dev`, use the exact localhost origin; `npm run preview` needs its own allowed origin.
+4. Optionally set `TURN_SIGNAL_HOST`, `TURN_SIGNAL_PORT` and `TURN_SIGNAL_PATH` to a self-hosted TLS PeerJS service. The default hosted signaling service and TURN service still see transport IPs, connection identifiers and timing. Configure their access-log retention and abuse controls; the app does not provide network anonymity or guarantee infrastructure log deletion.
 
-Only use limited, disposable test credentials: Vite embeds `VITE_*` values into the client bundle. Never put a long-lived secret here.
-
-**Current limitation:** without TURN configuration, direct ICE connections are permitted. Initialization fallback can also bypass relay-only settings. The app does not currently guarantee IP concealment, even in a built deployment. A production design needs fail-closed relay enforcement and short-lived credentials issued at runtime. The TURN and signaling providers will still see network metadata.
+Only routing IDs appear in new invite links. They are independent random signaling addresses, not proof of identity. Upgraded clients receive new addresses and must share new links and verify again. Local contact aliases are not transmitted. Legacy invite metadata is discarded on import and old local contact records are minimized when loaded. Fonts use local/system fallbacks without third-party fetches.
 
 ### Build and checks
 
@@ -111,7 +107,7 @@ The application implements security mechanisms rather than making an audited sec
 | --- | --- |
 | Peer authentication | Independent fingerprint entry and explicit changed-key re-verification now gate chat. Invites do not confer trust. Contact blocking and signaling authorization remain separate release gates. |
 | Encryption and session integrity | v2 adds signed transcript binding, role-bound key confirmation, transactional ratchet state, bounded queues, and tests for handshake, reconnect, concurrency, and failure paths. Independent cryptographic review or replacement and real two-browser integration testing remain release requirements. Forward secrecy is a design goal, not a validated guarantee. |
-| Network and metadata privacy | Enforce relay-only mode without fallback, use runtime TURN credentials and minimize invite and infrastructure metadata. |
+| Network and metadata privacy | Relay-only mode is mandatory, runtime credentials are issued server-side, and new invite cards carry only a routing address. Deployment, real ICE-candidate verification, rate limits, TURN quotas and infrastructure log retention still require verification. |
 | Device and browser security | Harden persistent identity-key handling, enforce a strict CSP with response headers and review the browser and dependency supply chain. |
 | File handling | File transfers now check acceptance, peer association and transfer tokens; cancellation and connection timeouts are implemented. Validate resource limits, malformed packets and failure paths before enabling for sensitive use. |
 | Post-quantum protection | No hybrid PQ key exchange or post-quantum ratchet is currently implemented. Evaluate according to the threat model. |
@@ -135,13 +131,16 @@ privatelink/
 │   ├── handshake.js             # Versioned signed handshake and transcript KDF
 │   ├── ratchet.js               # Experimental message-key ratchet
 │   ├── sessionTransport.js       # Bounded connection-bound packet queue
-│   ├── peerConfig.js            # WebRTC relay configuration
+│   ├── peerConfig.js            # Runtime relay-only ICE configuration
+│   ├── relayPolicy.js           # Relay configuration validation
 │   ├── fileTransfer.js          # Encrypted file chunks and buffering
 │   ├── localUser.js             # Device-local profile
 │   ├── friendsStore.js          # Contacts and invitations
 │   ├── trustStore.js            # Fingerprint pins
 │   ├── *.test.js                 # Unit and security regression tests
 │   └── index.css
+├── api/turn-credentials.js     # Same-origin credential endpoint
+├── server/turnCredentials.js   # Server-only coturn credential issuer
 ├── .env.example
 ├── DESIGN.md
 ├── index.html

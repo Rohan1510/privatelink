@@ -68,14 +68,14 @@ test("Alfa Romeo Theme - Design Tokens & Variables Verification", () => {
   );
 });
 
-test("Alfa Romeo Theme - HTML Font Resource Verification", () => {
+test("Alfa Romeo Theme - No third-party font requests", () => {
   const htmlPath = path.resolve("index.html");
   assert.ok(fs.existsSync(htmlPath), "index.html must exist");
 
   const html = fs.readFileSync(htmlPath, "utf-8");
   assert.ok(
-    html.includes("Space+Grotesk"),
-    "index.html must link Space Grotesk from Google Fonts"
+    !html.includes("fonts.googleapis.com") && !html.includes("fonts.gstatic.com") && !fs.readFileSync(path.resolve("src/index.css"), "utf-8").includes("fonts.googleapis.com"),
+    "PrivateLink must not request fonts from third-party servers"
   );
 });
 
