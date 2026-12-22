@@ -14,10 +14,10 @@ PrivateLink is a browser-based research and portfolio project exploring real-tim
 | Feature | Current implementation |
 | --- | --- |
 | One-to-one chat | Real-time WebRTC data channels using PeerJS |
-| Session encryption | Ephemeral P-256 ECDH key exchange and AES-GCM authenticated encryption |
+| Session encryption | Ephemeral P-256 ECDH, signed transcript-bound HKDF session keys, and AES-GCM authenticated encryption |
 | Peer identity | P-256 ECDSA-signed handshakes, independent fingerprint confirmation, and locally verified pins |
-| Message ratcheting | Experimental Double Ratchet–style engine using HKDF-SHA-256 and HMAC-SHA-256 |
-| Replay and tampering checks | Handshake nonce/timestamp checks, authenticated message headers and bounded per-gap skipped-key derivation |
+| Message ratcheting | Experimental classical Double Ratchet–style engine using HKDF-SHA-256 and HMAC-SHA-256; transactional, serialized state updates |
+| Replay and tampering checks | Versioned signed handshake, freshness checks, session-bound authenticated headers, and bounded skipped-message key cache |
 | Contacts | Persistent browser-local identities, editable display name, saved contacts and shareable invite links |
 | File transfer | Encrypted chunked file transfer, with receiver acceptance, cancellation, progress, and a 250 MiB per-file size limit |
 | Interface | React-based responsive chat interface with light and dark themes |
@@ -43,8 +43,8 @@ flowchart LR
 1. Each browser creates or loads its local identity key pair.
 2. PeerJS establishes a connection between the two peers.
 3. The peers exchange signed ephemeral session keys and check handshake freshness. A new or changed key must match a fingerprint obtained independently before the session unlocks. Previously verified pins can authenticate reconnects.
-4. ECDH and key derivation initialize the experimental ratchet. The app encrypts each message with AES-GCM, authenticating its header along with the ciphertext.
-5. Chat messages and file-control messages pass through a shared session packet queue to serialize ratchet operations. Accepted files transfer over a separate channel in encrypted 16 KiB chunks, with integrity checks and a stream-to-disk option where the browser supports it.
+4. Both signed handshakes bind fresh ECDH material to the complete session transcript and require role-bound HMAC key confirmation before trust unlocks. The experimental ratchet authenticates the session context and packet header with AES-GCM. Both peers must use the v2 client; no downgrade to v1 is permitted.
+5. Chat and file-control messages use bounded session queues. The ratchet commits state only after successful authenticated processing; transport or authentication failure closes the session and requires a fresh handshake. Accepted files transfer over a separate channel in encrypted 16 KiB chunks, with integrity checks and a stream-to-disk option where the browser supports it.
 6. On disconnect, the app clears active session state and the displayed conversation.
 
 The signaling service is still infrastructure. Optional TURN relays carry traffic when configured. These services can observe connection metadata even though message encryption is intended to protect content. A peer routing ID is not proof of identity.
@@ -101,7 +101,7 @@ npm run lint
 npm audit --omit=dev
 ```
 
-The December 22 baseline passed all 41 unit tests. The peer-verification update passed 47 tests, including trust-store and chat-screen locking regressions. The GitHub Actions workflow runs tests on supported Node.js versions and checks the build and runtime dependencies. Lint is currently non-blocking in CI. A passing test suite or dependency audit does not establish cryptographic security.
+The December 22 baseline passed all 41 unit tests. The peer-verification baseline passed 47 tests; the v2 session update adds handshake, key-confirmation, fault rollback and concurrent-traffic regression tests. The GitHub Actions workflow runs tests on supported Node.js versions and checks the build and runtime dependencies. Lint is currently non-blocking in CI. A passing test suite or dependency audit does not establish cryptographic security.
 
 ## Security posture and release roadmap
 
@@ -110,7 +110,7 @@ The application implements security mechanisms rather than making an audited sec
 | Area | Status / next step |
 | --- | --- |
 | Peer authentication | Independent fingerprint entry and explicit changed-key re-verification now gate chat. Invites do not confer trust. Contact blocking and signaling authorization remain separate release gates. |
-| Encryption and session integrity | Independently review or replace the custom protocol. A shared packet queue now serializes routine encryption/decryption operations; test handshake, reconnect, concurrent traffic and failure paths before claiming protocol security. Forward secrecy is a design goal, not a validated guarantee. |
+| Encryption and session integrity | v2 adds signed transcript binding, role-bound key confirmation, transactional ratchet state, bounded queues, and tests for handshake, reconnect, concurrency, and failure paths. Independent cryptographic review or replacement and real two-browser integration testing remain release requirements. Forward secrecy is a design goal, not a validated guarantee. |
 | Network and metadata privacy | Enforce relay-only mode without fallback, use runtime TURN credentials and minimize invite and infrastructure metadata. |
 | Device and browser security | Harden persistent identity-key handling, enforce a strict CSP with response headers and review the browser and dependency supply chain. |
 | File handling | File transfers now check acceptance, peer association and transfer tokens; cancellation and connection timeouts are implemented. Validate resource limits, malformed packets and failure paths before enabling for sensitive use. |
@@ -132,7 +132,9 @@ privatelink/
 │   ├── SecureChat.jsx            # Session, handshake and transfer orchestration
 │   ├── AlfaRomeoUI.jsx           # Chat interface
 │   ├── identity.js              # Device signing keys
+│   ├── handshake.js             # Versioned signed handshake and transcript KDF
 │   ├── ratchet.js               # Experimental message-key ratchet
+│   ├── sessionTransport.js       # Bounded connection-bound packet queue
 │   ├── peerConfig.js            # WebRTC relay configuration
 │   ├── fileTransfer.js          # Encrypted file chunks and buffering
 │   ├── localUser.js             # Device-local profile
