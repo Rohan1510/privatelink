@@ -1,191 +1,159 @@
-# PrivateConnect (SecureChat)
+# PrivateLink
 
-PrivateConnect is a **privacy-first, peer-to-peer secure messaging prototype** focused on **end-to-end encryption (E2EE)**, minimal metadata leakage, and zero message persistence. It is built as an **experimental learning project**, not a production messenger.
+**Peer-to-peer encrypted messaging for two people.**
 
-This project intentionally avoids centralized message storage and instead emphasizes **cryptographic correctness, protocol design, and threat modeling**.
+PrivateLink is a browser-based research and portfolio project exploring real-time communication, applied cryptography and privacy-aware application design. It connects two online peers directly through WebRTC, encrypts chat messages at the application layer, and avoids a centralized message history database.
 
----
+> **Status: Experimental security prototype (not production-ready).**
+> PrivateLink is not an independently audited messenger. Do not use it for confidential, regulated or safety-critical communications. Its custom cryptographic protocol and deployment require further security hardening.
 
-## 🚀 What This Project Is (and Is NOT)
+[Live demo](https://privatelink-snowy.vercel.app/) · [Design notes](DESIGN.md)
 
-**It IS:**
+## Features
 
-* A hands-on implementation of secure messaging concepts
-* A cryptography + networking learning project
-* A strong resume / research prototype
-* A foundation for a Signal-like v2 architecture
+| Feature | Current implementation |
+| --- | --- |
+| One-to-one chat | Real-time WebRTC data channels using PeerJS |
+| Session encryption | Ephemeral P-256 ECDH key exchange and AES-GCM authenticated encryption |
+| Peer identity | P-256 ECDSA-signed handshakes, displayed public-key fingerprints and locally pinned trust |
+| Message ratcheting | Experimental Double Ratchet–style engine using HKDF-SHA-256 and HMAC-SHA-256 |
+| Replay and tampering checks | Handshake nonce/timestamp checks, authenticated message headers and bounded per-gap skipped-key derivation |
+| Contacts | Persistent browser-local identities, editable display name, saved contacts and shareable invite links |
+| File transfer | Encrypted chunked file transfer, with receiver acceptance, cancellation, progress, and a 250 MiB per-file size limit |
+| Interface | React-based responsive chat interface with light and dark themes |
+| Storage | Device-local identity and contact metadata; message history kept in application memory, not a backend database |
 
-**It is NOT:**
+Both peers must be online. The project deliberately excludes group chat, bots, workspace administration, cloud accounts, offline delivery and multi-device synchronization.
 
-* A production-ready messaging app
-* A replacement for Signal / WhatsApp
-* A fully audited cryptographic system
+## Architecture
 
-If you treat it as production, you will create a false sense of security. Don’t.
-
----
-
-## 🔐 Core Security Goals
-
-* End-to-End Encryption (E2EE)
-* No plaintext messages on server
-* No long-term message storage
-* Peer identity verification
-* Forward secrecy (planned in v2)
-
----
-
-## 🧠 Architecture Overview
-
-**Current Version (v1):**
-
-* Peer-to-Peer communication using WebRTC (PeerJS)
-* Key exchange using **ECDH (P-256)**
-* Message encryption using **AES-GCM**
-* Browser-native Web Crypto API
-* No backend message database
-
-**High-level flow:**
-
-1. Peer identity keys generated locally
-2. Peers connect via signaling server (PeerJS)
-3. ECDH key exchange
-4. Shared secret → AES-GCM session key
-5. Encrypted messages exchanged
-
----
-
-## 🧪 Threat Model (Current Reality)
-
-### What is protected
-
-* Message content from network attackers
-* Message content from signaling server
-
-### What is NOT fully protected yet
-
-* Man-in-the-Middle (MITM) during first key exchange
-* No double ratchet (no forward secrecy yet)
-* No deniability guarantees
-* No replay protection beyond AES-GCM
-
-If you think this is "fully secure", you are lying to yourself.
-
----
-
-## 📁 Project Structure
-
-```
-privatelink/
-├── public/
-│   └── index.html
-├── src/
-│   ├── crypto/
-│   │   ├── identity.js
-│   │   ├── ecdh.js
-│   │   └── aes.js
-│   ├── network/
-│   │   └── peer.js
-│   ├── ui/
-│   │   └── ChatUI.jsx
-│   ├── App.jsx
-│   └── main.jsx
-├── README.md
-└── package.json
+```mermaid
+flowchart LR
+    A["Browser A"]
+    B["Browser B"]
+    S["PeerJS signaling"]
+    T["Optional TURN relay"]
+    A <-->|"Connection setup"| S
+    B <-->|"Connection setup"| S
+    A <-->|"Encrypted WebRTC data channel"| B
+    A -.->|"Relay when configured"| T
+    T -.-> B
 ```
 
----
+1. Each browser creates or loads its local identity key pair.
+2. PeerJS establishes a connection between the two peers.
+3. The peers exchange signed ephemeral session keys, check handshake freshness and compare identity fingerprints.
+4. ECDH and key derivation initialize the experimental ratchet. The app encrypts each message with AES-GCM, authenticating its header along with the ciphertext.
+5. Chat messages and file-control messages pass through a shared session packet queue to serialize ratchet operations. Accepted files transfer over a separate channel in encrypted 16 KiB chunks, with integrity checks and a stream-to-disk option where the browser supports it.
+6. On disconnect, the app clears active session state and the displayed conversation.
 
-## 🛠️ Tech Stack
+The signaling service is still infrastructure. Optional TURN relays carry traffic when configured. These services can observe connection metadata even though message encryption is intended to protect content. A peer routing ID is not proof of identity.
 
-* **Frontend:** React + Vite
-* **Crypto:** Web Crypto API
-* **Networking:** PeerJS (WebRTC)
-* **Encryption:** ECDH + AES-GCM
+## Technology
 
-No unnecessary dependencies. No backend bloat.
+- **Frontend:** React, Vite, Tailwind CSS, Lucide icons
+- **Transport:** PeerJS, WebRTC, STUN and optional TURN
+- **Cryptography:** Browser Web Crypto API (ECDSA, ECDH, HKDF, HMAC, AES-GCM)
+- **Local identity and contacts:** IndexedDB and localStorage
+- **Quality checks:** Node.js test runner, ESLint, GitHub Actions, npm dependency audit
 
----
+## Getting started
 
-## ▶️ How to Run
+Use Node.js 22 (22.12 or newer) and npm.
 
 ```bash
-npm install
+git clone https://github.com/Rohan1510/privatelink.git
+cd privatelink
+npm ci
 npm run dev
 ```
 
-Open in two browsers or devices, connect via Peer ID, exchange messages.
+Open the development URL shown by Vite in two separate browser profiles. For testing across devices, use a trusted HTTPS development deployment; Web Crypto requires a secure context.
 
-For a production build, configure a TURN relay before building:
+1. Copy the connection ID or share an invite.
+2. Connect to the other peer.
+3. Compare the identity fingerprints through a separate, already trusted channel before accepting trust. A new or changed fingerprint must not be assumed to belong to the intended contact.
+4. Exchange test messages or explicitly accept a non-sensitive file.
 
-```bash
-copy .env.example .env.production
+Invites are encoded contact cards, not encrypted secrets or identity proofs. Avoid sharing them publicly if they contain information you want to keep private.
+
+### Relay configuration
+
+For controlled relay tests, the existing configuration reads the following Vite variables from a local environment file (see [.env.example](.env.example)):
+
+```dotenv
+VITE_TURN_URL=turns:turn.example.com:5349?transport=tcp
+VITE_TURN_USERNAME=replace-with-temporary-username
+VITE_TURN_CREDENTIAL=replace-with-temporary-credential
 ```
 
-Set the three `VITE_TURN_*` values to short-lived credentials from a TURN
-credential service. Production builds intentionally fail without them, so a
-peer cannot learn another peer's direct IP address. Do not place permanent
-TURN credentials in a client build.
+Only use limited, disposable test credentials: Vite embeds `VITE_*` values into the client bundle. Never put a long-lived secret here.
 
----
+**Current limitation:** without TURN configuration, direct ICE connections are permitted. Initialization fallback can also bypass relay-only settings. The app does not currently guarantee IP concealment, even in a built deployment. A production design needs fail-closed relay enforcement and short-lived credentials issued at runtime. The TURN and signaling providers will still see network metadata.
 
-## 📌 Known Limitations (Be Honest)
+### Build and checks
 
-* No offline message support
-* No message delivery guarantees
-* No identity persistence across sessions
-* No multi-device sync
-* No cryptographic audit
+```bash
+npm run build
+npm run preview
+npm test
+npm run lint
+npm audit --omit=dev
+```
 
-These are **hard problems**, not missing features.
+At commit `d4c74f7` (December 20, 2026), all 41 existing unit tests passed when checked on December 22. The GitHub Actions workflow runs tests on supported Node.js versions and checks the build and runtime dependencies. Lint is currently non-blocking in CI. A passing test suite or dependency audit does not establish cryptographic security.
 
----
+## Security posture and release roadmap
 
-## 🧭 Roadmap
+The application implements security mechanisms rather than making an audited security guarantee. The custom ratchet is a learning implementation, not the official Signal protocol or library.
 
-### v2 (Serious Security)
+| Area | Status / next step |
+| --- | --- |
+| Peer authentication | Require explicit, independent verification and a safe key-change flow before trusting a contact; add blocking and contact authorization. |
+| Encryption and session integrity | Independently review or replace the custom protocol. A shared packet queue now serializes routine encryption/decryption operations; test handshake, reconnect, concurrent traffic and failure paths before claiming protocol security. Forward secrecy is a design goal, not a validated guarantee. |
+| Network and metadata privacy | Enforce relay-only mode without fallback, use runtime TURN credentials and minimize invite and infrastructure metadata. |
+| Device and browser security | Harden persistent identity-key handling, enforce a strict CSP with response headers and review the browser and dependency supply chain. |
+| File handling | File transfers now check acceptance, peer association and transfer tokens; cancellation and connection timeouts are implemented. Validate resource limits, malformed packets and failure paths before enabling for sensitive use. |
+| Post-quantum protection | No hybrid PQ key exchange or post-quantum ratchet is currently implemented. Evaluate according to the threat model. |
+| Assurance | Expand adversarial and integration tests, perform an independent security review, and document operational requirements. |
 
-* Double Ratchet Algorithm
-* Pre-keys & session setup
-* Identity verification (QR / fingerprint)
-* Replay protection
-* Better disconnect handling
+The app has no centralized conversation database, remote message deletion, phone-number login, linked-device account system or automated link previews. Risks specific to those features are out of scope for the current implementation, not evidence of general security.
 
-### v3 (Research / Paper)
+The UI and browser are part of the trust boundary: a compromised endpoint, malicious browser extension or compromised application distribution can expose content before encryption or after decryption. Local metadata and any files saved by users can persist. The app does not promise anonymity, deniability, guaranteed delivery or secure deletion.
 
-* Formal threat model
-* Protocol documentation
-* Security analysis
-* Performance evaluation
+## Project structure
 
----
+```text
+privatelink/
+├── .github/workflows/ci.yml    # Build and quality checks
+├── public/
+├── src/
+│   ├── App.jsx                 # Application entry UI
+│   ├── SecureChat.jsx            # Session, handshake and transfer orchestration
+│   ├── AlfaRomeoUI.jsx           # Chat interface
+│   ├── identity.js              # Device signing keys
+│   ├── ratchet.js               # Experimental message-key ratchet
+│   ├── peerConfig.js            # WebRTC relay configuration
+│   ├── fileTransfer.js          # Encrypted file chunks and buffering
+│   ├── localUser.js             # Device-local profile
+│   ├── friendsStore.js          # Contacts and invitations
+│   ├── trustStore.js            # Fingerprint pins
+│   ├── *.test.js                 # Unit and security regression tests
+│   └── index.css
+├── .env.example
+├── DESIGN.md
+├── index.html
+├── package.json
+├── vercel.json
+└── README.md
+```
 
-## 📄 Resume & Academic Value
+## Purpose
 
-This project demonstrates:
+PrivateLink demonstrates browser-native cryptography, peer networking, secure-session design, privacy trade-offs, and security-oriented testing as an engineering project. Its next milestone is a smaller, rigorously hardened text-chat release rather than adding more features.
 
-* Applied cryptography
-* Secure protocol design thinking
-* Real-world threat modeling
-* Systems + frontend integration
+## License
 
-Much stronger than generic CRUD or chat apps.
+MIT (as stated in the original README; intended as a learning and experimentation project).
 
----
-
-## ⚠️ Final Reality Check
-
-If your goal is **learning, research, and credibility** → this project is solid.
-If your goal is **shipping a consumer app** → you are nowhere near ready.
-
-That gap is exactly where growth happens.
-
----
-
-## 📜 License
-
-MIT (for learning and experimentation only)
-
----
-
-**Author:** Rohan Krishna Surapaneni
+**Author:** Rohan Krishna Surapaneni.
