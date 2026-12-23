@@ -2,7 +2,7 @@
 
 **Peer-to-peer encrypted messaging for two people.**
 
-PrivateLink is a browser-based research and portfolio project exploring real-time communication, applied cryptography and privacy-aware application design. It connects two online peers through relay-only WebRTC, encrypts chat messages at the application layer, and avoids a centralized message history database.
+PrivateLink is a browser-based research and portfolio project exploring real-time communication, applied cryptography and privacy-aware application design. It connects two online peers through direct WebRTC (STUN-only), encrypts chat messages at the application layer, and avoids a centralized message history database.
 
 > **Status: Experimental security prototype (not production-ready).**
 > PrivateLink is not an independently audited messenger. Do not use it for confidential, regulated or safety-critical communications. Its custom cryptographic protocol and deployment require further security hardening.
@@ -32,11 +32,9 @@ flowchart LR
     A["Browser A"]
     B["Browser B"]
     S["PeerJS signaling"]
-    T["Required TURN relay"]
     A <-->|"Connection setup"| S
     B <-->|"Connection setup"| S
-    A <-->|"Encrypted relay traffic"| T
-    T <-->|"Encrypted relay traffic"| B
+    A <-->|"Encrypted direct traffic"| B
 ```
 
 1. Each browser creates or loads its local identity key pair.
@@ -46,12 +44,12 @@ flowchart LR
 5. Chat and file-control messages use bounded session queues. The ratchet commits state only after successful authenticated processing; transport or authentication failure closes the session and requires a fresh handshake. Accepted files transfer over a separate channel in encrypted 16 KiB chunks, with integrity checks and a stream-to-disk option where the browser supports it.
 6. On disconnect, the app clears active session state and the displayed conversation.
 
-The signaling service is still infrastructure. TLS TURN relays are required to carry traffic. These services can observe connection metadata even though message encryption is intended to protect content. A peer routing ID is not proof of identity.
+The hosted PeerJS signaling service and Google STUN service are still infrastructure and can observe connection metadata. In direct mode, peers may learn each other’s IP addresses. Message encryption does not hide network addresses. A peer routing ID is not proof of identity.
 
 ## Technology
 
 - **Frontend:** React, Vite, Tailwind CSS, Lucide icons
-- **Transport:** PeerJS, WebRTC with mandatory TLS TURN
+- **Transport:** PeerJS, WebRTC with explicit STUN-only ICE
 - **Cryptography:** Browser Web Crypto API (ECDSA, ECDH, HKDF, HMAC, AES-GCM)
 - **Local identity and contacts:** IndexedDB and localStorage
 - **Quality checks:** Node.js test runner, ESLint, GitHub Actions, npm dependency audit
@@ -76,31 +74,11 @@ Open the development URL shown by Vite in two separate browser profiles. For tes
 
 Invites are encoded contact cards, not encrypted secrets or identity proofs. Avoid sharing them publicly if they contain information you want to keep private.
 
-### Relay-only deployment (required)
+### Temporary STUN-only deployment (no TURN required)
 
-Every PeerJS instance uses `iceTransportPolicy: "relay"` with TLS TURN URLs and per-request credentials. Direct ICE/STUN fallback is disabled in development and production. If the credential issuer or relay is unavailable, the app stays offline.
+Every PeerJS instance uses explicit STUN-only ICE options and secure signaling. No TURN credentials, endpoint or account are required; the existing Vercel frontend can deploy without TURN environment variables. There is no implicit fallback to PeerJS's default TURN servers.
 
-**Option A: Cloudflare managed TURN (no separate server required).**
-
-1. In [Cloudflare Realtime TURN](https://developers.cloudflare.com/realtime/turn/generate-credentials/), create a TURN key. Save its key ID and secret privately (these are not the Cloudflare account ID or a general API token).
-2. In Vercel Project Settings → Environment Variables, set the following for Production:
-
-   | Name | Value |
-   | --- | --- |
-   | `TURN_PROVIDER` | `cloudflare` |
-   | `TURN_KEY_ID` | TURN key ID |
-   | `TURN_KEY_API_TOKEN` | TURN key secret (sensitive) |
-   | `TURN_ALLOWED_ORIGIN` | `https://privatelink-snowy.vercel.app` (or your exact production origin) |
-   | `TURN_ISSUER_ENABLED` | `false` until abuse controls are configured |
-
-3. Configure [edge rate limiting](https://vercel.com/docs/vercel-firewall/vercel-waf/rate-limiting) on POST `/api/turn-credentials` (for example, 10 requests per IP per minute to start); review usage limits and costs. Cloudflare's [free-tier allowance](https://developers.cloudflare.com/realtime/sfu/platform/pricing/) is not a hard billing cap. The issuer is anonymous: Origin validation and rate limiting alone cannot prevent distributed abuse. Monitor egress, restrict access to trusted testers if necessary and revoke the TURN key or disable issuance if abuse is detected. Do not enable an unrestricted public service without stronger abuse controls.
-4. Set `TURN_ISSUER_ENABLED=true` once ready, redeploy with the new variables, and test two separate browser profiles. Only Cloudflare's TLS TURN URLs on ports 443 and 5349 are passed to the browser; STUN and plaintext TURN are discarded.
-
-**Option B: Self-hosted coturn.** Provision a TLS-enabled TURN service with `use-auth-secret`, TLS certificates and a strong `static-auth-secret`. Configure TURN allocation/bandwidth quotas, deny unsafe relay destinations, and protect the credential endpoint as above. Set `TURN_PROVIDER=coturn` (the default), `TURN_URLS`, `TURN_SHARED_SECRET`, `TURN_ALLOWED_ORIGIN` and `TURN_ISSUER_ENABLED=true` in server-side deployment settings (see [.env.example](.env.example)).
-
-Never use `VITE_*` for secrets; for local development use a gitignored `.env.local`. Both providers issue one-hour credentials and rotate a minute before expiry; active sessions close and reconnect with a fresh relay. For local `npm run dev`, use the exact localhost origin; `npm run preview` needs its own allowed origin. Responses are not cacheable.
-
-Optionally set `TURN_SIGNAL_HOST`, `TURN_SIGNAL_PORT` and `TURN_SIGNAL_PATH` to a self-hosted TLS PeerJS service. The default hosted signaling service and TURN service still see transport IPs, connection identifiers and timing. Configure their access-log retention and abuse controls; the app does not provide network anonymity or guarantee infrastructure log deletion.
+**Privacy and availability limitation:** peers may see each other’s IP addresses, and connections may fail on restrictive NATs, firewalls or mobile networks. The app warns users in the interface. This mode is for a non-sensitive demo, not an anonymous or production-grade messenger. Restore relay-only mode with short-lived credentials and verified infrastructure before claiming IP privacy.
 
 Only routing IDs appear in new invite links. They are independent random signaling addresses, not proof of identity. Upgraded clients receive new addresses and must share new links and verify again. Local contact aliases are not transmitted. Legacy invite metadata is discarded on import and old local contact records are minimized when loaded. Fonts use local/system fallbacks without third-party fetches.
 
@@ -124,7 +102,7 @@ The application implements security mechanisms rather than making an audited sec
 | --- | --- |
 | Peer authentication | Independent fingerprint entry and explicit changed-key re-verification now gate chat. Invites do not confer trust. Contact blocking and signaling authorization remain separate release gates. |
 | Encryption and session integrity | v2 adds signed transcript binding, role-bound key confirmation, transactional ratchet state, bounded queues, and tests for handshake, reconnect, concurrency, and failure paths. Independent cryptographic review or replacement and real two-browser integration testing remain release requirements. Forward secrecy is a design goal, not a validated guarantee. |
-| Network and metadata privacy | Relay-only mode is mandatory, runtime credentials are issued server-side, and new invite cards carry only a routing address. Deployment, real ICE-candidate verification, rate limits, TURN quotas and infrastructure log retention still require verification. |
+| Network and metadata privacy | STUN-only demo mode exposes peer IP addresses and may fail on restrictive networks. Routing-only invites remain. Restore mandatory relay-only transport, runtime credentials, rate limits and quotas before a privacy-focused release; verify actual selected ICE candidates. |
 | Device and browser security | Harden persistent identity-key handling, enforce a strict CSP with response headers and review the browser and dependency supply chain. |
 | File handling | File transfers now check acceptance, peer association and transfer tokens; cancellation and connection timeouts are implemented. Validate resource limits, malformed packets and failure paths before enabling for sensitive use. |
 | Post-quantum protection | No hybrid PQ key exchange or post-quantum ratchet is currently implemented. Evaluate according to the threat model. |
@@ -148,17 +126,13 @@ privatelink/
 │   ├── handshake.js             # Versioned signed handshake and transcript KDF
 │   ├── ratchet.js               # Experimental message-key ratchet
 │   ├── sessionTransport.js       # Bounded connection-bound packet queue
-│   ├── peerConfig.js            # Runtime relay-only ICE configuration
-│   ├── relayPolicy.js           # Relay configuration validation
+│   ├── peerConfig.js            # Explicit STUN-only ICE configuration
 │   ├── fileTransfer.js          # Encrypted file chunks and buffering
 │   ├── localUser.js             # Device-local profile
 │   ├── friendsStore.js          # Contacts and invitations
 │   ├── trustStore.js            # Fingerprint pins
 │   ├── *.test.js                 # Unit and security regression tests
 │   └── index.css
-├── api/turn-credentials.js     # Same-origin credential endpoint
-├── server/turnCredentials.js   # Server-only Cloudflare/coturn credential issuer
-├── .env.example
 ├── DESIGN.md
 ├── index.html
 ├── package.json
