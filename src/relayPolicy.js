@@ -1,5 +1,14 @@
 export const TURN_TTL_SECONDS = 3600;
 export const TURN_REFRESH_MARGIN_MS = 60_000;
+export const CLOUDFLARE_TLS_TURN_URLS = Object.freeze([
+  "turns:turn.cloudflare.com:443?transport=tcp",
+  "turns:turn.cloudflare.com:5349?transport=tcp",
+]);
+
+export function isCloudflareCredential(username, credential) {
+  return typeof username === "string" && /^[\x21-\x7e]{1,126}$/.test(username) &&
+    typeof credential === "string" && /^[\x21-\x7e]{16,256}$/.test(credential);
+}
 
 // TLS TURN only, explicit TCP and port. No STUN URLs, embedded credentials, or URI paths.
 export function isSecureTurnUrl(value) {

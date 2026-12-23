@@ -80,10 +80,27 @@ Invites are encoded contact cards, not encrypted secrets or identity proofs. Avo
 
 Every PeerJS instance uses `iceTransportPolicy: "relay"` with TLS TURN URLs and per-request credentials. Direct ICE/STUN fallback is disabled in development and production. If the credential issuer or relay is unavailable, the app stays offline.
 
-1. Provision a TLS-enabled TURN service (for example coturn with `use-auth-secret`, TLS certificates and a strong `static-auth-secret`). Configure TURN allocation/bandwidth quotas and deny unsafe relay destinations. Deploy edge rate limiting on `POST /api/turn-credentials` before enabling the public anonymous issuer: Origin validation is not bot authentication.
-2. Set `TURN_URLS`, `TURN_SHARED_SECRET`, `TURN_ALLOWED_ORIGIN` (the exact app origin), and `TURN_ISSUER_ENABLED=true` as **server-only** environment variables (see [.env.example](.env.example)). On Vercel set them in deployment settings; for local development use a gitignored `.env.local`. Never use `VITE_*` for secrets. The API issues random, expiring TURN usernames and coturn REST credentials with no contact or message data; responses are not cacheable.
-3. Credentials are valid for one hour and rotate a minute before expiry; active sessions close and reconnect with a fresh relay. For local `npm run dev`, use the exact localhost origin; `npm run preview` needs its own allowed origin.
-4. Optionally set `TURN_SIGNAL_HOST`, `TURN_SIGNAL_PORT` and `TURN_SIGNAL_PATH` to a self-hosted TLS PeerJS service. The default hosted signaling service and TURN service still see transport IPs, connection identifiers and timing. Configure their access-log retention and abuse controls; the app does not provide network anonymity or guarantee infrastructure log deletion.
+**Option A: Cloudflare managed TURN (no separate server required).**
+
+1. In [Cloudflare Realtime TURN](https://developers.cloudflare.com/realtime/turn/generate-credentials/), create a TURN key. Save its key ID and secret privately (these are not the Cloudflare account ID or a general API token).
+2. In Vercel Project Settings → Environment Variables, set the following for Production:
+
+   | Name | Value |
+   | --- | --- |
+   | `TURN_PROVIDER` | `cloudflare` |
+   | `TURN_KEY_ID` | TURN key ID |
+   | `TURN_KEY_API_TOKEN` | TURN key secret (sensitive) |
+   | `TURN_ALLOWED_ORIGIN` | `https://privatelink-snowy.vercel.app` (or your exact production origin) |
+   | `TURN_ISSUER_ENABLED` | `false` until abuse controls are configured |
+
+3. Configure [edge rate limiting](https://vercel.com/docs/vercel-firewall/vercel-waf/rate-limiting) on POST `/api/turn-credentials` (for example, 10 requests per IP per minute to start); review usage limits and costs. Cloudflare's [free-tier allowance](https://developers.cloudflare.com/realtime/sfu/platform/pricing/) is not a hard billing cap. The issuer is anonymous: Origin validation and rate limiting alone cannot prevent distributed abuse. Monitor egress, restrict access to trusted testers if necessary and revoke the TURN key or disable issuance if abuse is detected. Do not enable an unrestricted public service without stronger abuse controls.
+4. Set `TURN_ISSUER_ENABLED=true` once ready, redeploy with the new variables, and test two separate browser profiles. Only Cloudflare's TLS TURN URLs on ports 443 and 5349 are passed to the browser; STUN and plaintext TURN are discarded.
+
+**Option B: Self-hosted coturn.** Provision a TLS-enabled TURN service with `use-auth-secret`, TLS certificates and a strong `static-auth-secret`. Configure TURN allocation/bandwidth quotas, deny unsafe relay destinations, and protect the credential endpoint as above. Set `TURN_PROVIDER=coturn` (the default), `TURN_URLS`, `TURN_SHARED_SECRET`, `TURN_ALLOWED_ORIGIN` and `TURN_ISSUER_ENABLED=true` in server-side deployment settings (see [.env.example](.env.example)).
+
+Never use `VITE_*` for secrets; for local development use a gitignored `.env.local`. Both providers issue one-hour credentials and rotate a minute before expiry; active sessions close and reconnect with a fresh relay. For local `npm run dev`, use the exact localhost origin; `npm run preview` needs its own allowed origin. Responses are not cacheable.
+
+Optionally set `TURN_SIGNAL_HOST`, `TURN_SIGNAL_PORT` and `TURN_SIGNAL_PATH` to a self-hosted TLS PeerJS service. The default hosted signaling service and TURN service still see transport IPs, connection identifiers and timing. Configure their access-log retention and abuse controls; the app does not provide network anonymity or guarantee infrastructure log deletion.
 
 Only routing IDs appear in new invite links. They are independent random signaling addresses, not proof of identity. Upgraded clients receive new addresses and must share new links and verify again. Local contact aliases are not transmitted. Legacy invite metadata is discarded on import and old local contact records are minimized when loaded. Fonts use local/system fallbacks without third-party fetches.
 
@@ -140,7 +157,7 @@ privatelink/
 │   ├── *.test.js                 # Unit and security regression tests
 │   └── index.css
 ├── api/turn-credentials.js     # Same-origin credential endpoint
-├── server/turnCredentials.js   # Server-only coturn credential issuer
+├── server/turnCredentials.js   # Server-only Cloudflare/coturn credential issuer
 ├── .env.example
 ├── DESIGN.md
 ├── index.html
