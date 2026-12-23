@@ -245,6 +245,11 @@ function Sidebar({
             </button>
           </div>
 
+          <div className="error-alert profile-notice">
+            <AlertTriangle size={12} />
+            <span>Direct mode: peers may see your IP address. Some networks block direct connections.</span>
+          </div>
+
           {peerNotice && (
             <div className="error-alert profile-notice">
               <AlertTriangle size={12} />
@@ -674,6 +679,11 @@ function ChatScreen({
           <span className="caption font-mono fingerprint-value">{fingerprint}</span>
         </div>
       )}
+
+      <div className="error-alert direct-mode-notice">
+        <AlertTriangle size={12} />
+        <span>Direct mode: peers may see your IP address. No TURN relay.</span>
+      </div>
 
       {/* MESSAGE STREAM */}
       <div className="chat-messages-scroll">
