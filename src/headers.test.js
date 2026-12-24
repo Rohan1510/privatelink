@@ -1,26 +1,41 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import fs from "node:fs";
-import path from "node:path";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 
-test("Production Headers & CSP Verification", () => {
-  const htmlPath = path.resolve("index.html");
-  assert.ok(fs.existsSync(htmlPath), "index.html must exist");
+const config = JSON.parse(readFileSync(new URL("../vercel.json", import.meta.url), "utf8"));
+const site = config.headers.find(rule => rule.source === "/(.*)");
+const headers = new Map(site.headers.map(({ key, value }) => [key.toLowerCase(), value]));
 
-  const content = fs.readFileSync(htmlPath, "utf-8");
+function sources(directive) {
+  const rules = headers.get("content-security-policy").split(";").map(rule => rule.trim().split(/\s+/));
+  const matches = rules.filter(([name]) => name === directive);
+  assert.equal(matches.length, 1, `Expected exactly one ${directive} directive`);
+  return matches[0].slice(1);
+}
 
-  // Verify Content Security Policy meta tag presence
-  assert.ok(content.includes('http-equiv="Content-Security-Policy"'), "CSP meta tag must be present in index.html");
+test("all routes deny framing and preserve privacy and MIME protections", () => {
+  assert.deepEqual(sources("frame-ancestors"), ["'none'"]);
+  assert.equal(headers.get("x-frame-options"), "DENY");
+  assert.equal(headers.get("referrer-policy"), "no-referrer");
+  assert.equal(headers.get("x-content-type-options"), "nosniff");
+});
 
-  // Extract CSP content string
-  const cspMatch = content.match(/http-equiv="Content-Security-Policy"\s+content="([^"]+)"/);
-  assert.ok(cspMatch, "CSP content attribute must be extractable");
-  const csp = cspMatch[1];
+test("the response CSP denies by default and limits assets to the app origin", () => {
+  for (const name of ["default-src", "base-uri", "object-src", "form-action", "frame-src", "worker-src", "script-src-attr"]) {
+    assert.deepEqual(sources(name), ["'none'"], name);
+  }
+  for (const name of ["style-src", "img-src", "font-src"]) {
+    assert.deepEqual(sources(name), ["'self'"], name);
+  }
+});
 
-  // Verify strict rules
-  assert.ok(!csp.includes("'unsafe-inline'"), "CSP must NOT contain 'unsafe-inline' directive");
-  assert.ok(csp.includes("object-src 'none'"), "CSP must include object-src 'none'");
-  assert.ok(csp.includes("base-uri 'none'"), "CSP must include base-uri 'none'");
-  assert.ok(csp.includes("frame-ancestors 'none'"), "CSP must include frame-ancestors 'none'");
-  assert.ok(csp.includes("form-action 'none'"), "CSP must include form-action 'none'");
+test("only the hashed loader can initiate script loading", () => {
+  const loader = 'const app = document.createElement("script"); app.type = "module"; app.src = "/assets/app.js"; document.head.append(app);';
+  const hash = createHash("sha256").update(loader).digest("base64");
+  assert.deepEqual(sources("script-src"), [`'sha256-${hash}'`, "'strict-dynamic'"]);
+});
+
+test("the only external connections allowed are HTTPS and WSS to PeerJS Cloud", () => {
+  assert.deepEqual(sources("connect-src"), ["'self'", "https://0.peerjs.com", "wss://0.peerjs.com"]);
 });
