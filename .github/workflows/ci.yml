@@ -87,15 +87,8 @@ jobs:
       - name: Build Production Distribution
         run: npm run build
 
-      - name: Verify Built Output Carries Strict CSP
-        run: |
-          test -f dist/index.html || { echo "::error::dist/index.html missing after build"; exit 1; }
-          grep -q 'http-equiv="Content-Security-Policy"' dist/index.html \
-            || { echo "::error::CSP meta tag missing from built dist/index.html"; exit 1; }
-          if grep -q "unsafe-inline" dist/index.html; then
-            echo "::error::Built CSP contains 'unsafe-inline'"; exit 1
-          fi
-          echo "Built output CSP verified."
+      - name: Verify CSP response headers and built script hash
+        run: node .github/scripts/verify-built-csp.js
 
       - name: Upload Production Build
         uses: actions/upload-artifact@v4
