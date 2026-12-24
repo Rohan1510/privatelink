@@ -1,12 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Peer } from "peerjs";
+import { SignalingPeer, validPeerAddress } from "./signaling";
 import { LimitedConnection, createRateLimit } from "./peerTransport";
 import { loadOrCreateIdentity } from "./identity";
 import { generateDHKeyPair, computeDHSecret, DoubleRatchetSession, MAX_RATCHET_PLAINTEXT_BYTES } from "./ratchet";
 import { createSignedHandshake, verifySignedHandshake, deriveSessionMaterial, importConfirmationKey, createKeyConfirmation, verifyKeyConfirmation, HANDSHAKE_MAX_AGE_MS, PROTOCOL_VERSION } from "./handshake";
 import { sendSessionEnvelope, receiveSessionEnvelope } from "./sessionTransport";
 import { loadTrustedStore, saveTrustedStore, peerTrustState, verifyPeerFingerprint, revokePeerPin } from "./trustStore";
-import { createDirectPeerOptions, isDirectConnection, getRoutingId, createRoutingId } from "./peerConfig";
+import { isDirectConnection, getRoutingId, createRoutingId } from "./peerConfig";
 import {
   MAX_FILE_SIZE_BYTES,
   FILE_CHUNK_SIZE,
@@ -98,12 +98,14 @@ export default function SecureChat({ user, onRename } = {}) {
   const [friends, setFriends] = useState(() => getFriends(user?.userId));
   const [rawMyFingerprint, setRawMyFingerprint] = useState("");
   const [inboundInvite, setInboundInvite] = useState(null);
+  const [connectionRequest, setConnectionRequest] = useState(null);
   const [peerNotice, setPeerNotice] = useState("");
 
   const myIdRef = useRef("");
   const peerRef = useRef(null);
   const connRef = useRef(null);
   const pendingConnRef = useRef(null);
+  const dialTimeoutRef = useRef(null);
   const identityRef = useRef(null);
   const sessionRef = useRef({});
   const trustedRef = useRef(loadTrustedStore());
@@ -153,6 +155,8 @@ export default function SecureChat({ user, onRename } = {}) {
     console.warn("[SecureChat] connection reset:", reason);
 
     clearTimeout(sessionRef.current?.handshakeTimer);
+    clearTimeout(sessionRef.current?.verificationTimer);
+    clearTimeout(dialTimeoutRef.current);
     if (sessionRef.current?.ratchet) {
       try {
         sessionRef.current.ratchet.destroy();
@@ -188,6 +192,7 @@ export default function SecureChat({ user, onRename } = {}) {
     setFileTransfers([]);
 
     setMessages([]);
+    setPeerId("");
     setInput("");
     setStatus("disconnected");
     statusRef.current = "disconnected";
@@ -243,8 +248,8 @@ export default function SecureChat({ user, onRename } = {}) {
         reliable: true,
         serialization: "binary",
       });
-    } catch (err) {
-      console.error("File connection failed:", err);
+    } catch {
+      // The failure below is shown locally without logging signaling details.
     }
     const isActive = () => outgoingFilesRef.current.get(transferId) === transfer;
     const fail = (error) => {
@@ -259,8 +264,7 @@ export default function SecureChat({ user, onRename } = {}) {
     const timeout = () => fail("Transfer timed out");
     armFileTimeout(transfer, timeout);
 
-    fileConn.on("error", (err) => {
-      console.error("File connection error:", err);
+    fileConn.on("error", () => {
       fail("File connection failed");
     });
 
@@ -321,10 +325,16 @@ export default function SecureChat({ user, onRename } = {}) {
     });
   }, [stopFileTransfer, updateTransfer]);
 
+  const fileAccepted = useCallback((peerId, transferId) => (
+    trustRef.current === "verified" && statusRef.current === "secure" &&
+    connRef.current?.peer === peerId && incomingFilesRef.current.get(transferId)?.accepted === true &&
+    !fileConnectionsRef.current.has(transferId)
+  ), []);
+
   const handleFileConnection = useCallback((fileConn) => {
     const transferId = fileConn.label.slice("file:".length);
     const transfer = incomingFilesRef.current.get(transferId);
-    if (trustRef.current !== "verified" || statusRef.current !== "secure" || !transfer?.accepted || fileConn.peer !== connRef.current?.peer || fileConnectionsRef.current.has(transferId)) {
+    if (!fileAccepted(fileConn.peer, transferId)) {
       fileConn.close();
       return;
     }
@@ -421,7 +431,7 @@ export default function SecureChat({ user, onRename } = {}) {
         fail("Could not receive file");
       });
     });
-  }, [stopFileTransfer, updateTransfer]);
+  }, [fileAccepted, stopFileTransfer, updateTransfer]);
 
   const handleInboundEnvelope = useCallback((envelope) => {
     if (envelope.kind === "chat") {
@@ -514,6 +524,13 @@ export default function SecureChat({ user, onRename } = {}) {
       if (decision === "verified") {
         const queued = queuedPacketsRef.current.splice(0);
         await Promise.all(queued.map(processInboundRatchetPacket));
+      } else {
+        state.verificationTimer = setTimeout(() => {
+          if (isActive() && statusRef.current === "verification_required") {
+            cleanupAndReset(conn, "Verification expired");
+            setPeerNotice("Verification expired. Reconnect to try again.");
+          }
+        }, 120_000);
       }
     };
 
@@ -658,16 +675,17 @@ export default function SecureChat({ user, onRename } = {}) {
     setFriends(getFriends(user?.userId));
   }, [user?.userId]);
 
-  // Check for deep-link invite in URL hash
+  // Keep only the parsed address while the invitation is awaiting a decision.
   useEffect(() => {
-    if (typeof window === "undefined") return;
-    const hash = window.location.hash;
-    if (hash && hash.includes("invite=")) {
-      const parsed = parseInvitePayload(hash);
-      if (parsed) {
-        setInboundInvite(parsed);
-      }
-    }
+    const readInvite = () => {
+      const { hash, pathname, search } = window.location;
+      if (!hash.startsWith("#invite=")) return;
+      setInboundInvite(parseInvitePayload(hash));
+      window.history.replaceState(window.history.state, "", pathname + search);
+    };
+    readInvite();
+    window.addEventListener("hashchange", readInvite);
+    return () => window.removeEventListener("hashchange", readInvite);
   }, []);
 
   useEffect(() => {
@@ -689,9 +707,11 @@ export default function SecureChat({ user, onRename } = {}) {
       let peer;
       try {
         // Use explicit STUN-only ICE for every initialization, no implicit TURN.
-        peer = new Peer(id, {
-          ...createDirectPeerOptions(),
-          serializers: { binary: LimitedConnection, default: LimitedConnection },
+        peer = new SignalingPeer(id, {
+          available: () => !cancelled && statusRef.current === "disconnected" &&
+            !connRef.current && !pendingConnRef.current,
+          fileAccepted,
+          showRequest: setConnectionRequest,
         });
       } catch {
         clearPeer();
@@ -732,9 +752,8 @@ export default function SecureChat({ user, onRename } = {}) {
           setPeerNotice("Signaling connection interrupted. Reconnect when available.");
         }
       });
-      const allowConnection = createRateLimit(12, 2);
       peer.on("connection", (conn) => {
-        if (!current() || !allowConnection() || !(conn instanceof LimitedConnection) ||
+        if (!current() || !(conn instanceof LimitedConnection) ||
             !conn.reliable || typeof conn.label !== "string" || conn.label.length > 128) {
           conn.close();
           return;
@@ -743,7 +762,7 @@ export default function SecureChat({ user, onRename } = {}) {
           handleFileConnection(conn);
           return;
         }
-        if (connRef.current) {
+        if (connRef.current || pendingConnRef.current) {
           conn.close();
           return;
         }
@@ -772,14 +791,17 @@ export default function SecureChat({ user, onRename } = {}) {
         peerInst.destroy();
       }
     };
-  }, [setupConn, handleFileConnection, cleanupAndReset]);
+  }, [setupConn, handleFileConnection, fileAccepted, cleanupAndReset]);
 
   /* ===== INITIATE OUTBOUND CONNECTION ===== */
   function connect(targetId) {
-    // Callers like the Allies list pass the ID directly because the peerId
-    // state set just before this call has not updated yet (stale closure).
-    const target = (typeof targetId === "string" ? targetId : peerId || "").trim();
-    if (!target) return;
+    const target = typeof targetId === "string" ? targetId.trim() : "";
+    if (!target || statusRef.current !== "disconnected" || connRef.current || pendingConnRef.current) return;
+    if (!validPeerAddress(target)) {
+      setPeerId("");
+      setPeerNotice("Enter a valid connection ID.");
+      return;
+    }
 
     if (target === myIdRef.current) {
       alert("❌ You cannot connect to your own Secure ID.");
@@ -791,55 +813,60 @@ export default function SecureChat({ user, onRename } = {}) {
       alert("The connection endpoint is not ready. Please retry.");
       return;
     }
-    if (peer.disconnected) {
-      // Lost the signaling server (sleep, network change): re-register first.
-      try {
-        peer.reconnect();
-      } catch (err) {
-        console.warn("Peer reconnect failed:", err);
-      }
+    if (!peer.allowDial()) {
+      setPeerId("");
+      setPeerNotice("Too many connection attempts. Wait 5 seconds and try again.");
+      return;
     }
-
+    peer.clearRequest();
+    setPeerNotice("");
     setPeerId(target);
     setStatus("connecting");
     statusRef.current = "connecting";
 
-    const conn = peer.connect(target, { reliable: true });
-    const previousPending = pendingConnRef.current;
-    pendingConnRef.current = conn;
-    if (previousPending && previousPending !== conn) previousPending.close();
-
+    let conn = null;
     const failConnect = (message) => {
-      clearTimeout(connectTimeout);
-      if (connRef.current === conn || pendingConnRef.current !== conn) return;
-      pendingConnRef.current = null;
-      try {
-        conn.close();
-      } catch {
-        // ignore
-      }
-      if (statusRef.current === "connecting") {
-        setStatus("disconnected");
-        statusRef.current = "disconnected";
-        alert(message);
-      }
+      peer.off("open", dial);
+      if (peerRef.current !== peer || pendingConnRef.current !== conn || statusRef.current !== "connecting") return;
+      cleanupAndReset(null, "Outgoing connection failed");
+      setPeerNotice(message);
     };
-    const connectTimeout = setTimeout(
-      () => failConnect("❌ Connection timed out. Make sure your friend has PrivateLink open and the ID is correct."),
-      20000
+    const dial = () => {
+      if (peerRef.current !== peer || statusRef.current !== "connecting" || pendingConnRef.current) return;
+      try {
+        conn = peer.connect(target, { reliable: true });
+      } catch {
+        failConnect("Could not start the connection.");
+        return;
+      }
+      if (!conn) {
+        conn = null;
+        failConnect("Signaling unavailable. Please retry.");
+        return;
+      }
+      pendingConnRef.current = conn;
+      conn.on("open", () => {
+        if (pendingConnRef.current !== conn) { conn.close(); return; }
+        clearTimeout(dialTimeoutRef.current);
+        pendingConnRef.current = null;
+        setupConn(conn, true);
+      });
+      conn.on("error", () => failConnect("Could not connect to this peer."));
+    };
+    dialTimeoutRef.current = setTimeout(
+      () => failConnect("Connection timed out. Check the ID and ask your contact to accept the request."),
+      50_000
     );
-
-    conn.on("open", () => {
-      clearTimeout(connectTimeout);
-      if (pendingConnRef.current !== conn) { conn.close(); return; }
-      pendingConnRef.current = null;
-      if (connRef.current && connRef.current.open) { conn.close(); return; }
-      setupConn(conn, true);
-    });
-    conn.on("error", (err) => {
-      console.error("Peer connect error:", err);
-      failConnect("❌ Failed to connect to peer");
-    });
+    if (peer.open) dial();
+    else {
+      peer.once("open", dial);
+      try {
+        if (peer.disconnected) peer.reconnect();
+      } catch {
+        failConnect("Signaling unavailable. Please retry.");
+      }
+    }
+    return true;
   }
 
   /* ===== EXPLICIT TRUST CONFIRMATION ===== */
@@ -856,6 +883,7 @@ export default function SecureChat({ user, onRename } = {}) {
     if (!saveTrustedStore(next)) return { ok: false, error: "Could not save verification. Chat remains locked." };
     trustedRef.current = next;
 
+    clearTimeout(state.verificationTimer);
     trustRef.current = "verified";
     statusRef.current = "secure";
     setTrust("verified");
@@ -1021,16 +1049,10 @@ export default function SecureChat({ user, onRename } = {}) {
     }
     handleAddFriend(inviteFriend);
     setInboundInvite(null);
-    if (typeof window !== "undefined" && window.location.hash.includes("invite=")) {
-      window.history.replaceState(null, "", window.location.pathname);
-    }
   }, [handleAddFriend]);
 
   const handleDismissInvite = useCallback(() => {
     setInboundInvite(null);
-    if (typeof window !== "undefined" && window.location.hash.includes("invite=")) {
-      window.history.replaceState(null, "", window.location.pathname);
-    }
   }, []);
 
   const myInvite = myId ? generateInvitePayload(myId) : null;
@@ -1040,7 +1062,6 @@ export default function SecureChat({ user, onRename } = {}) {
     <AlfaRomeoUI
       myId={myId}
       peerId={peerId}
-      setPeerId={setPeerId}
       status={status}
       trust={trust}
       fingerprint={trust === "verified" ? fingerprintStr : ""}
@@ -1060,6 +1081,8 @@ export default function SecureChat({ user, onRename } = {}) {
       user={user}
       onRename={onRename}
       peerNotice={peerNotice}
+      connectionRequest={connectionRequest}
+      onRespond={(request, accept) => peerRef.current?.respond(request, accept)}
       friends={friends}
       onAddFriend={handleAddFriend}
       onRemoveFriend={handleRemoveFriend}

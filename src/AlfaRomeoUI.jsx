@@ -70,7 +70,8 @@ function initials(name, fallback = "AR") {
 function Sidebar({
   myId,
   peerId,
-  setPeerId,
+  connectionRequest,
+  onRespond,
   connect,
   isSelfConnect,
   status,
@@ -165,9 +166,8 @@ function Sidebar({
   const connectDirect = (e) => {
     e.preventDefault();
     const target = directId.trim();
-    if (!target || !myId || isConnecting || target === myId) return;
-    setPeerId(target);
-    connect(target);
+    if (!target || !myId || isConnecting || isConnected || target === myId) return;
+    if (connect(target)) setDirectId("");
   };
 
   const query = search.trim().toLowerCase();
@@ -191,6 +191,24 @@ function Sidebar({
         </div>
         <ThemeToggle />
       </div>
+
+      {connectionRequest && (
+        <section aria-label="Incoming connection" aria-live="polite" className="profile-card mx-4 mt-3">
+          <h2 className="label-caps mb-2">Incoming connection</h2>
+          <p className="caption font-mono break-all mb-2">{connectionRequest.peerId}</p>
+          <p className="caption mb-3">
+            Accepting may reveal your IP address to this peer. This request expires in 30 seconds.
+          </p>
+          <div className="inbound-invite-actions">
+            <button type="button" className="btn-accent btn-sm" onClick={() => onRespond(connectionRequest, true)}>
+              Accept connection
+            </button>
+            <button type="button" className="btn-ghost btn-sm" onClick={() => onRespond(connectionRequest, false)}>
+              Decline
+            </button>
+          </div>
+        </section>
+      )}
 
       <div className="sidebar-scroll">
         {/* PROFILE CARD */}
@@ -358,14 +376,12 @@ function Sidebar({
                       tabIndex={0}
                       className={`contact-item ${isActive ? "contact-item-active" : ""}`}
                       onClick={() => {
-                        if (isActive || isConnecting) return;
-                        setPeerId(friend.id);
+                        if (isConnected || isConnecting) return;
                         connect(friend.id);
                       }}
                       onKeyDown={(e) => {
-                        if ((e.key === "Enter" || e.key === " ") && !isActive && !isConnecting) {
+                        if ((e.key === "Enter" || e.key === " ") && !isConnected && !isConnecting) {
                           e.preventDefault();
-                          setPeerId(friend.id);
                           connect(friend.id);
                         }
                       }}
@@ -421,14 +437,15 @@ function Sidebar({
           <input
             className={`field ${directIsSelf || isSelfConnect ? "field-error" : ""}`}
             value={directId}
+            maxLength={128}
             onChange={(e) => setDirectId(e.target.value)}
             placeholder="Paste a friend's Secure ID…"
-            disabled={isConnecting}
+            disabled={isConnecting || isConnected}
           />
           <button
             type="submit"
             className="btn-accent btn-sm"
-            disabled={!directId.trim() || !myId || isConnecting || directIsSelf}
+            disabled={!directId.trim() || !myId || isConnecting || isConnected || directIsSelf}
             title="Connect"
           >
             {isConnecting ? <Loader2 size={14} className="spin" /> : <ChevronRight size={14} />}
@@ -459,7 +476,7 @@ function WelcomePane({ status, peerId, friends = [], myInvite }) {
             <h2 className="welcome-title">Connecting…</h2>
             <p className="welcome-text">
               Opening an encrypted channel to <strong>{target?.displayName || peerId}</strong>.
-              They need to have PrivateLink open.
+              Ask them to accept the connection in PrivateLink.
             </p>
           </>
         ) : (
@@ -818,7 +835,8 @@ function ChatScreen({
 export default function AlfaRomeoUI({
   myId,
   peerId,
-  setPeerId,
+  connectionRequest,
+  onRespond,
   status,
   trust,
   fingerprint,
@@ -855,7 +873,8 @@ export default function AlfaRomeoUI({
       <Sidebar
         myId={myId}
         peerId={peerId}
-        setPeerId={setPeerId}
+        connectionRequest={connectionRequest}
+        onRespond={onRespond}
         connect={connect}
         isSelfConnect={isSelfConnect}
         status={status}

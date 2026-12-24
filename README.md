@@ -38,7 +38,7 @@ flowchart LR
 ```
 
 1. Each browser creates or loads its local identity key pair.
-2. PeerJS establishes a connection between the two peers.
+2. The receiver accepts an incoming connection request before PrivateLink starts WebRTC on their device.
 3. The peers exchange signed ephemeral session keys and check handshake freshness. A new or changed key must match a fingerprint obtained independently before the session unlocks. Previously verified pins can authenticate reconnects.
 4. Both signed handshakes bind fresh ECDH material to the complete session transcript and require role-bound HMAC key confirmation before trust unlocks. The experimental ratchet authenticates the session context and packet header with AES-GCM. Both peers must use the v2 client; no downgrade to v1 is permitted.
 5. Chat and file-control messages use bounded session queues. The ratchet commits state only after successful authenticated processing; transport or authentication failure closes the session and requires a fresh handshake. Accepted files transfer over a separate channel in encrypted 16 KiB chunks, with integrity checks and a stream-to-disk option where the browser supports it.
@@ -68,7 +68,7 @@ npm run dev
 Open the development URL shown by Vite in two separate browser profiles. For testing across devices, use a trusted HTTPS development deployment; Web Crypto requires a secure context.
 
 1. Copy the connection ID or share an invite.
-2. Connect to the other peer.
+2. Connect to the other peer. Ask them to choose **Accept connection** within 30 seconds. Accept only requests you expect, as the direct connection can expose your IP address.
 3. Each peer copies their own displayed fingerprint and shares it in person or through a separate, already trusted channel. Paste the complete fingerprint received from your contact into the verification field. Chat stays locked if it does not match. The presented remote fingerprint is hidden until verified. Existing pins from older versions require one-time re-verification.
 4. Exchange test messages or explicitly accept a non-sensitive file.
 
@@ -81,6 +81,14 @@ Every PeerJS instance uses explicit STUN-only ICE options and secure signaling. 
 **Privacy and availability limitation:** peers may see each other’s IP addresses, and connections may fail on restrictive NATs, firewalls or mobile networks. The app warns users in the interface. This mode is for a non-sensitive demo, not an anonymous or production-grade messenger. Restore relay-only mode with short-lived credentials and verified infrastructure before claiming IP privacy.
 
 Only routing IDs appear in new invite links. They are independent random signaling addresses, not proof of identity. Upgraded clients receive new addresses and must share new links and verify again. Local contact aliases are not transmitted. Legacy invite metadata is discarded on import and old local contact records are minimized when loaded. Fonts use local/system fallbacks without third-party fetches.
+
+### Signaling limits and metadata retention
+
+PrivateLink accepts one pending chat request at a time. The receiver allows a burst of four chat requests and replenishes one slot every 10 seconds. Declined and unanswered requests suppress repeat prompts from that address for 60 seconds from arrival. File channels require a previously accepted transfer from the verified chat peer.
+
+The browser holds a pending offer and up to 32 ICE candidates in memory for at most 30 seconds. It discards unrelated candidates and removes expired requests. An unverified session closes after two minutes. The app removes an invite fragment from the current URL on import. The local routing address, saved contacts and verified pins persist across visits so that contacts can reconnect.
+
+PeerServer Cloud handles signaling addresses, session descriptions, ICE candidates and channel labels. The shared service controls its own logging, retention and server-side quotas. These require separate verification with the operator before production use. The client pins PeerJS 1.5.5 because admission runs inside its message dispatch. Run the signaling tests and verify the consent prompt before upgrading. [PeerServer Cloud](https://peerjs.com/server/cloud)
 
 ### Build and checks
 
