@@ -1,85 +1,97 @@
 const DB_NAME = "privatelink-id";
 const STORE = "keys";
+const IDENTITY = "identity";
+const ALGORITHM = { name: "ECDSA", namedCurve: "P-256" };
+
+let identityPromise;
 
 function openDB() {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(DB_NAME, 1);
-    req.onupgradeneeded = () => {
-      req.result.createObjectStore(STORE);
-    };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    const request = indexedDB.open(DB_NAME, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore(STORE);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
   });
 }
 
-export async function loadOrCreateIdentity() {
-  try {
-    const db = await openDB();
-    
-    // Read existing key from IndexedDB in a dedicated transaction
-    const existing = await new Promise((res, rej) => {
-      try {
-        const tx = db.transaction(STORE, "readonly");
-        const store = tx.objectStore(STORE);
-        const r = store.get("identity");
-        r.onsuccess = () => res(r.result);
-        r.onerror = () => rej(r.error);
-      } catch (err) {
-        rej(err);
-      }
-    });
-
-    if (existing && existing.privateKey && existing.publicKey) {
-      let publicKeyRaw = existing.publicKeyRaw;
-      if (!publicKeyRaw) {
-        try {
-          publicKeyRaw = new Uint8Array(await crypto.subtle.exportKey("raw", existing.publicKey));
-          const record = { privateKey: existing.privateKey, publicKey: existing.publicKey, publicKeyRaw };
-          const txWrite = db.transaction(STORE, "readwrite");
-          txWrite.objectStore(STORE).put(record, "identity");
-          return record;
-        } catch (err) {
-          console.warn("Could not export existing public key, regenerating keypair:", err);
-        }
-      } else {
-        return existing;
-      }
-    }
-
-    // Generate new keypair
-    const keyPair = await crypto.subtle.generateKey(
-      { name: "ECDSA", namedCurve: "P-256" },
-      true,
-      ["sign", "verify"]
-    );
-
-    const publicKeyRaw = new Uint8Array(await crypto.subtle.exportKey("raw", keyPair.publicKey));
-    const record = {
-      privateKey: keyPair.privateKey,
-      publicKey: keyPair.publicKey,
-      publicKeyRaw
-    };
-
+async function hardenIdentity(existing) {
+  let keyPair = existing;
+  let privateKey = existing?.privateKey;
+  if (!privateKey) {
+    keyPair = await crypto.subtle.generateKey(ALGORITHM, false, ["sign", "verify"]);
+    privateKey = keyPair.privateKey;
+  } else if (privateKey.extractable) {
+    // Preserve the public identity and clear the temporary migration buffer.
+    const encoded = await crypto.subtle.exportKey("pkcs8", privateKey);
     try {
-      const txWrite = db.transaction(STORE, "readwrite");
-      txWrite.objectStore(STORE).put(record, "identity");
-    } catch (e) {
-      console.warn("Could not persist identity to IndexedDB:", e);
+      privateKey = await crypto.subtle.importKey("pkcs8", encoded, ALGORITHM, false, ["sign"]);
+    } finally {
+      new Uint8Array(encoded).fill(0);
     }
-
-    return record;
-  } catch (err) {
-    console.warn("IndexedDB storage unavailable, falling back to in-memory identity keypair:", err);
-    const keyPair = await crypto.subtle.generateKey(
-      { name: "ECDSA", namedCurve: "P-256" },
-      true,
-      ["sign", "verify"]
-    );
-    const publicKeyRaw = new Uint8Array(await crypto.subtle.exportKey("raw", keyPair.publicKey));
-    return {
-      privateKey: keyPair.privateKey,
-      publicKey: keyPair.publicKey,
-      publicKeyRaw
-    };
   }
+
+  const publicKeyRaw = keyPair.publicKeyRaw ??
+    new Uint8Array(await crypto.subtle.exportKey("raw", keyPair.publicKey));
+  return { privateKey, publicKey: keyPair.publicKey, publicKeyRaw };
+}
+
+function readIdentity(db) {
+  return new Promise((resolve, reject) => {
+    const request = db.transaction(STORE).objectStore(STORE).get(IDENTITY);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function isHardened(record) {
+  return record?.privateKey?.extractable === false && record.publicKey && record.publicKeyRaw;
+}
+
+function persistIdentity(db, candidate) {
+  return new Promise((resolve, reject) => {
+    const transaction = db.transaction(STORE, "readwrite");
+    const store = transaction.objectStore(STORE);
+    const request = store.get(IDENTITY);
+    let selected;
+    request.onsuccess = () => {
+      // Another tab may have completed the migration or first launch.
+      if (isHardened(request.result)) {
+        selected = request.result;
+      } else {
+        selected = candidate;
+        store.put(candidate, IDENTITY);
+      }
+    };
+    transaction.oncomplete = () => resolve(selected);
+    transaction.onabort = () => reject(transaction.error);
+  });
+}
+
+async function initializeIdentity() {
+  let db;
+  let existing;
+  try {
+    db = await openDB();
+    existing = await readIdentity(db);
+  } catch (error) {
+    console.warn("IndexedDB unavailable. Using an in-memory device identity.", error);
+    db?.close();
+    return hardenIdentity();
+  }
+
+  try {
+    if (isHardened(existing)) return existing;
+    const candidate = await hardenIdentity(existing?.publicKey ? existing : undefined);
+    return await persistIdentity(db, candidate);
+  } finally {
+    db.close();
+  }
+}
+
+export function loadOrCreateIdentity() {
+  identityPromise ??= initializeIdentity().catch((error) => {
+    identityPromise = undefined;
+    throw error;
+  });
+  return identityPromise;
 }
