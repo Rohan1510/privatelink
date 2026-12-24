@@ -8,9 +8,97 @@ import {
   bytesToB64,
   b64ToBytes,
   FILE_CHUNK_SIZE,
+  FILE_WINDOW,
+  MAX_FILE_SIZE_BYTES,
+  admitFilePacket,
+  appendTransfer,
+  hasFileCapacity,
+  parseFileOffer,
   waitForWritableBuffer,
   FILE_BUFFER_HIGH_WATER
 } from "./fileTransfer.js";
+
+function offer(size = FILE_CHUNK_SIZE + 1) {
+  return {
+    transferId: makeTransferId(), size, totalChunks: Math.ceil(size / FILE_CHUNK_SIZE),
+    name: "report.pdf", type: "application/pdf",
+    token: bytesToB64(new Uint8Array(16)), key: bytesToB64(new Uint8Array(32)),
+  };
+}
+
+it("bounds offers, aggregate storage and retained downloads", () => {
+  const transfers = new Map();
+  assert.ok(hasFileCapacity(transfers, MAX_FILE_SIZE_BYTES));
+  assert.equal(hasFileCapacity(transfers, MAX_FILE_SIZE_BYTES, 1), false);
+  transfers.set("first", offer(1));
+  assert.equal(hasFileCapacity(transfers, MAX_FILE_SIZE_BYTES), false);
+  for (let i = 0; i < 3; i++) transfers.set(i, offer(1));
+  assert.equal(hasFileCapacity(transfers, 1), false);
+  transfers.delete("first");
+  assert.ok(hasFileCapacity(transfers, 1));
+});
+
+it("validates offer metadata and keeps acceptance and write state local", () => {
+  const valid = offer();
+  for (const invalid of [
+    { transferId: "id" }, { token: "" }, { key: valid.token }, { totalChunks: 1 },
+    { size: MAX_FILE_SIZE_BYTES + 1 }, { name: "x".repeat(256) }, { type: {} },
+  ]) assert.throws(() => parseFileOffer({ ...valid, ...invalid }));
+  const parsed = parseFileOffer({ ...valid, name: "a/b", accepted: true, writable: {}, nextIndex: 20 });
+  assert.equal(parsed.name, "a_b");
+  assert.equal(parsed.accepted, undefined);
+  assert.equal(parsed.writable, undefined);
+  assert.equal(parsed.nextIndex, 0);
+});
+
+function receiver(size, window) {
+  const transfer = parseFileOffer(offer(size));
+  const { transferId, token, totalChunks } = transfer;
+  const send = packet => admitFilePacket(transfer, { transferId, ...packet });
+  const auth = { type: "file_auth", token };
+  const start = { type: "file_start", size, totalChunks, window };
+  assert.throws(() => send(start));
+  assert.throws(() => send({ ...auth, token: "wrong" }));
+  send(auth);
+  assert.throws(() => send(auth));
+  send(start);
+  assert.throws(() => send(start));
+  return { transfer, send };
+}
+
+it("checks chunk index, exact IV, ciphertext and final length before queueing", () => {
+  const { send } = receiver(FILE_CHUNK_SIZE + 1);
+  const chunk = { type: "file_chunk", index: 0, iv: new ArrayBuffer(12), ciphertext: new ArrayBuffer(FILE_CHUNK_SIZE + 16) };
+  for (const invalid of [
+    { index: 1 }, { iv: new ArrayBuffer(13) }, { ciphertext: new ArrayBuffer(FILE_CHUNK_SIZE + 17) },
+    { ciphertext: new ArrayBuffer(16) }, { type: "file_end" }, { transferId: makeTransferId() },
+  ]) assert.throws(() => send({ ...chunk, ...invalid }));
+  send(chunk);
+  assert.throws(() => send(chunk));
+  assert.throws(() => send({ ...chunk, index: 1 }));
+  send({ ...chunk, index: 1, ciphertext: new ArrayBuffer(17) });
+  send({ type: "file_end" });
+  assert.throws(() => send({ type: "file_end" }));
+});
+
+it("bounds pending writes for both negotiated and legacy transfers", () => {
+  for (const window of [FILE_WINDOW, undefined]) {
+    const limit = window ?? 256;
+    const { transfer, send } = receiver((limit + 1) * FILE_CHUNK_SIZE, window);
+    const chunk = { type: "file_chunk", iv: new ArrayBuffer(12), ciphertext: new ArrayBuffer(FILE_CHUNK_SIZE + 16) };
+    for (let index = 0; index < limit; index++) send({ ...chunk, index });
+    assert.throws(() => send({ ...chunk, index: limit }));
+    transfer.nextIndex = limit;
+    send({ ...chunk, index: limit });
+  }
+});
+
+it("evicts completed rows without hiding active transfers", () => {
+  let rows = [{ transferId: "active", status: "sending" }];
+  for (let i = 0; i < 100; i++) rows = appendTransfer(rows, { transferId: String(i), status: "failed" });
+  assert.equal(rows.length, 32);
+  assert.equal(rows[0].transferId, "active");
+});
 
 describe("makeTransferId", () => {
   it("generates a valid URL-safe transfer ID", () => {
