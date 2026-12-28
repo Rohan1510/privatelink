@@ -265,7 +265,7 @@ function Sidebar({
 
           <div className="error-alert profile-notice">
             <AlertTriangle size={12} />
-            <span>Direct mode: peers may see your IP address. Some networks block direct connections.</span>
+            <span>Relay-only mode: Cloudflare routes traffic; the service can observe network metadata.</span>
           </div>
 
           {peerNotice && (
@@ -699,7 +699,7 @@ function ChatScreen({
 
       <div className="error-alert direct-mode-notice">
         <AlertTriangle size={12} />
-        <span>Direct mode: peers may see your IP address. No TURN relay.</span>
+        <span>Relay-only transport. No direct or STUN fallback.</span>
       </div>
 
       {/* MESSAGE STREAM */}

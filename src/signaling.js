@@ -1,5 +1,5 @@
 import * as PeerJS from "peerjs";
-import { createDirectPeerOptions } from "./peerConfig.js";
+import { isRelayConfig } from "./relayPolicy.js";
 import { LimitedConnection, createRateLimit } from "./peerTransport.js";
 import { validTransferId } from "./fileTransfer.js";
 
@@ -39,13 +39,15 @@ export class SignalingPeer extends Peer {
   allowFile = createRateLimit(8, 1);
   allowDial = createRateLimit(4, 0.2);
 
-  constructor(id, { available, fileAccepted, showRequest }) {
+  constructor(id, { available, fileAccepted, showRequest, relayConfig, relayExpiresAt }) {
+    if (!isRelayConfig(relayConfig) || !Number.isSafeInteger(relayExpiresAt) || relayExpiresAt <= Date.now()) throw new Error("Private relay configuration required");
     super(id, {
-      ...createDirectPeerOptions(),
+      debug: 0, secure: true, config: relayConfig,
       token: crypto.randomUUID(),
       referrerPolicy: "no-referrer",
       serializers: { binary: LimitedConnection, default: LimitedConnection },
     });
+    this.relayExpiresAt = relayExpiresAt;
     this.available = available;
     this.fileAccepted = fileAccepted;
     this.showRequest = showRequest;
@@ -55,6 +57,25 @@ export class SignalingPeer extends Peer {
       for (const timer of this.cooldowns.values()) clearTimeout(timer);
       this.cooldowns.clear();
     });
+  }
+
+  refreshRelay(config, expiresAt) {
+    if (!isRelayConfig(config) || !Number.isSafeInteger(expiresAt) || expiresAt <= Date.now()) throw new Error("Private relay configuration required");
+    // PeerJS 1.5.5 reads options.config when creating each RTCPeerConnection.
+    // Keep existing connections on relay-only policy while rotating credentials.
+    this.options.config = config;
+    this.relayExpiresAt = expiresAt;
+    for (const connections of this._connections.values()) {
+      for (const connection of connections) {
+        const pc = connection.peerConnection;
+        if (pc && pc.signalingState !== "closed") pc.setConfiguration({ ...pc.getConfiguration(), ...config });
+      }
+    }
+  }
+
+  connect(id, options) {
+    if (Date.now() >= this.relayExpiresAt) return;
+    return super.connect(id, options);
   }
 
   clearRequest() {
@@ -68,7 +89,7 @@ export class SignalingPeer extends Peer {
     const pending = this.pending;
     if (!pending || pending.request !== request) return;
     this.clearRequest();
-    if (!accept || !this.open || Date.now() >= pending.expires || !this.available()) return;
+    if (!accept || !this.open || Date.now() >= this.relayExpiresAt || Date.now() >= pending.expires || !this.available()) return;
     clearTimeout(this.cooldowns.get(request.peerId));
     this.cooldowns.delete(request.peerId);
     this.startOffer(pending.offer);
@@ -83,6 +104,7 @@ export class SignalingPeer extends Peer {
   }
 
   offer(src, payload) {
+    if (Date.now() >= this.relayExpiresAt) return;
     const { connectionId, label, reliable, serialization } = payload;
     if (serialization !== "binary" || reliable !== true || typeof label !== "string" ||
         label.length > 128 || this.getConnection(src, connectionId)) return;
