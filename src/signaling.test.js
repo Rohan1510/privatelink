@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import * as PeerJS from "peerjs";
 import { SignalingPeer } from "./signaling.js";
 
+const relayConfig = { iceTransportPolicy: "relay", iceServers: [{ urls: ["turns:turn.cloudflare.com:443?transport=tcp"], username: "test-user", credential: "test-credential-123456" }] };
+
 const offer = (src = "pl-bob", fields = {}) => ({
   type: "OFFER", src,
   payload: {
@@ -34,13 +36,16 @@ function setup(t, options = {}) {
     constructor(sdp) { Object.assign(this, sdp); }
   };
   globalThis.RTCPeerConnection = class {
-    constructor() { allocations.push(this); }
+    constructor(config) { this.config = config; allocations.push(this); }
+    getConfiguration() { return this.config; }
+    setConfiguration(config) { this.config = config; }
     setRemoteDescription(sdp) { this.remote = sdp; return new Promise(() => {}); }
     addIceCandidate() { this.candidates = (this.candidates ?? 0) + 1; }
     close() {}
   };
   let request;
   const peer = new SignalingPeer("pl-alice", {
+    relayConfig, relayExpiresAt: Date.now() + 3600_000,
     available: () => true,
     fileAccepted: () => false,
     showRequest: value => { request = value; },
@@ -139,4 +144,28 @@ test("file offers require matching prior approval and bypass the chat prompt", t
   receive(offer("pl-bob", { label: "file:" + id }));
   assert.equal(allocations.length, 1);
   assert.equal(request(), undefined);
+});
+
+test("signaling uses only Cloudflare relay and rotates existing and future allocations", t => {
+  const { peer, receive, allocations, request } = setup(t);
+  receive(offer());
+  peer.respond(request(), true);
+  assert.equal(allocations[0].getConfiguration().iceTransportPolicy, "relay");
+  assert.deepEqual(allocations[0].getConfiguration().iceServers, relayConfig.iceServers);
+  const rotated = { ...relayConfig, iceServers: [{ ...relayConfig.iceServers[0], credential: "new-credential-123456" }] };
+  peer.refreshRelay(rotated, Date.now() + 3600_000);
+  assert.deepEqual(allocations[0].getConfiguration().iceServers, rotated.iceServers);
+  assert.equal(peer.options.config, rotated);
+  assert.throws(() => peer.refreshRelay({ ...rotated, iceTransportPolicy: "all" }, Date.now() + 3600_000));
+});
+
+test("expired relay credentials block new outbound and consented inbound negotiations", t => {
+  const { peer, receive, allocations, request } = setup(t);
+  receive(offer());
+  peer.relayExpiresAt = Date.now() - 1;
+  peer.respond(request(), true);
+  assert.equal(allocations.length, 0);
+  receive(offer("pl-other"));
+  assert.equal(request(), null);
+  assert.equal(peer.connect("pl-other", { reliable: true }), undefined);
 });

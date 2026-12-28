@@ -1,3 +1,5 @@
+import { TURN_TTL_SECONDS, TURN_REFRESH_MARGIN_MS, isRelayConfig } from "./relayPolicy.js";
+
 const ROUTING_KEY = "privatelink-routing-id-v2";
 const ROUTING_ID = /^pl-[0-9a-f]{32}$/;
 
@@ -16,29 +18,34 @@ export function getRoutingId() {
   return id;
 }
 
-// Temporary demo mode. Explicit ICE servers avoid PeerJS's built-in TURN servers.
-const STUN_URL = "stun:stun.l.google.com:19302";
-
-export function createDirectPeerOptions() {
-  return {
-    debug: 0,
-    secure: true,
-    config: {
-      iceTransportPolicy: "all",
-      iceServers: [{ urls: STUN_URL }],
-    },
-  };
-}
-
-export function isDirectConnection(connection) {
+export async function loadRelayConfig({ accessCode, fetchImpl = globalThis.fetch, signal, now = Date.now } = {}) {
+  if (typeof accessCode !== "string" || !/^[0-9a-f]{64}$/i.test(accessCode)) throw new Error("Invalid relay access code");
+  const request = new AbortController();
+  const abort = () => request.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener("abort", abort, { once: true });
+  const timer = setTimeout(abort, 10_000);
+  let data;
   try {
-    const config = connection?.peerConnection?.getConfiguration();
-    return config?.iceTransportPolicy === "all" &&
-      Array.isArray(config.iceServers) && config.iceServers.length === 1 &&
-      config.iceServers.every(server => {
-        const urls = Array.isArray(server.urls) ? server.urls : [server.urls];
-        return urls.length === 1 && urls[0] === STUN_URL &&
-          !server.username && !server.credential;
-      });
-  } catch { return false; }
+    const response = await fetchImpl("/api/turn-credentials", {
+      method: "POST", cache: "no-store", credentials: "same-origin", redirect: "error", signal: request.signal,
+      headers: { Accept: "application/json", Authorization: "Bearer " + accessCode },
+    });
+    if (!response.ok) throw new Error("Private relay unavailable");
+    data = await response.json();
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
+  const timestamp = now();
+  const config = {
+    iceTransportPolicy: "relay",
+    iceServers: [{ urls: data?.urls, username: data?.username, credential: data?.credential }],
+  };
+  if (request.signal.aborted || data?.provider !== "cloudflare" || !isRelayConfig(config) ||
+      !Number.isSafeInteger(data.expiresAt) || data.expiresAt <= timestamp + TURN_REFRESH_MARGIN_MS ||
+      data.expiresAt > timestamp + (TURN_TTL_SECONDS + 60) * 1000) {
+    throw new Error("Invalid or expired relay configuration");
+  }
+  return { expiresAt: data.expiresAt, config };
 }
