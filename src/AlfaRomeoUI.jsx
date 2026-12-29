@@ -197,7 +197,7 @@ function Sidebar({
           <h2 className="label-caps mb-2">Incoming connection</h2>
           <p className="caption font-mono break-all mb-2">{connectionRequest.peerId}</p>
           <p className="caption mb-3">
-            Accepting may reveal your IP address to this peer. This request expires in 30 seconds.
+            Accept only if you expect this request. It expires in 30 seconds.
           </p>
           <div className="inbound-invite-actions">
             <button type="button" className="btn-accent btn-sm" onClick={() => onRespond(connectionRequest, true)}>
@@ -248,7 +248,7 @@ function Sidebar({
               )}
               <div className="profile-status">
                 <span className={myId ? "dot-live" : "dot-idle"} />
-                {myId ? "Online · reachable" : "Starting endpoint…"}
+                {myId ? "Online · TURN only" : peerNotice ? "Offline" : "Starting endpoint…"}
               </div>
             </div>
           </div>
@@ -256,16 +256,11 @@ function Sidebar({
           <label className="label-caps profile-id-label">YOUR CONNECTION ID</label>
           <div className="profile-id-row">
             <div className="profile-id-box" title={myId}>
-              {myId || <span className="shimmer-text">Initializing…</span>}
+              {myId || (peerNotice ? "Unavailable" : <span className="shimmer-text">Initializing…</span>)}
             </div>
             <button onClick={copyMyId} className="icon-btn" disabled={!myId} title="Copy Connection ID">
               {copiedId ? <CheckCircle size={14} /> : <Copy size={14} />}
             </button>
-          </div>
-
-          <div className="error-alert profile-notice">
-            <AlertTriangle size={12} />
-            <span>Direct mode: peers may see your IP address. Some networks block direct connections.</span>
           </div>
 
           {peerNotice && (
@@ -667,7 +662,7 @@ function ChatScreen({
               </span>
               <span className="badge badge-success hide-narrow">
                 <span className="dot-live" />
-                EPOCH {ratchetEpoch}
+                TURN · EPOCH {ratchetEpoch}
               </span>
             </>
           )}
@@ -696,11 +691,6 @@ function ChatScreen({
           <span className="caption font-mono fingerprint-value">{fingerprint}</span>
         </div>
       )}
-
-      <div className="error-alert direct-mode-notice">
-        <AlertTriangle size={12} />
-        <span>Direct mode: peers may see your IP address. No TURN relay.</span>
-      </div>
 
       {/* MESSAGE STREAM */}
       <div className="chat-messages-scroll">

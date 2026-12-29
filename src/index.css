@@ -2286,8 +2286,3 @@ html, body, #root {
     display: none;
   }
 }
-
-.direct-mode-notice {
-  flex-shrink: 0;
-  margin: 0.5rem 1rem;
-}

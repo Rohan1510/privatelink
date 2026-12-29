@@ -6,7 +6,7 @@ import { generateDHKeyPair, computeDHSecret, DoubleRatchetSession, MAX_RATCHET_P
 import { createSignedHandshake, verifySignedHandshake, deriveSessionMaterial, importConfirmationKey, createKeyConfirmation, verifyKeyConfirmation, HANDSHAKE_MAX_AGE_MS, PROTOCOL_VERSION } from "./handshake";
 import { sendSessionEnvelope, receiveSessionEnvelope } from "./sessionTransport";
 import { loadTrustedStore, saveTrustedStore, peerTrustState, verifyPeerFingerprint, revokePeerPin } from "./trustStore";
-import { isDirectConnection, getRoutingId, createRoutingId } from "./peerConfig";
+import { isRelayConnection, loadRelay, getRoutingId, createRoutingId } from "./peerConfig";
 import {
   MAX_FILE_SIZE_BYTES,
   FILE_CHUNK_SIZE,
@@ -221,7 +221,7 @@ export default function SecureChat({ user, onRename } = {}) {
     const state = sessionRef.current;
     const conn = connRef.current;
     const isCurrent = () => sessionRef.current === state && connRef.current === conn;
-    const isActive = () => isCurrent() && !!conn?.open && isDirectConnection(conn) && trustRef.current === "verified" && statusRef.current === "secure";
+    const isActive = () => isCurrent() && !!conn?.open && isRelayConnection(conn) && trustRef.current === "verified" && statusRef.current === "secure";
     if (!isActive() || !state.ratchet) {
       if (conn && isCurrent()) cleanupAndReset(conn, "Secure connection unavailable");
       throw new Error("Secure connection is not available");
@@ -286,7 +286,7 @@ export default function SecureChat({ user, onRename } = {}) {
 
     fileConn.on("open", async () => {
       if (!isActive()) return;
-      if (!isDirectConnection(fileConn)) { fail("Direct connection configuration rejected"); return; }
+      if (!isRelayConnection(fileConn)) { fail("TURN relay check failed"); return; }
       try {
         fileConn.send({ type: "file_auth", transferId, token: transfer.token });
         fileConn.send({ type: "file_start", transferId, totalChunks: transfer.totalChunks, size: transfer.size, window: windowed ? FILE_WINDOW : 0 });
@@ -298,7 +298,7 @@ export default function SecureChat({ user, onRename } = {}) {
           const plaintext = await transfer.file.slice(start, Math.min(start + FILE_CHUNK_SIZE, transfer.file.size)).arrayBuffer();
           const { iv, ciphertext } = await encryptFileChunk(transfer.key, plaintext, fileAAD(transferId, index, transfer.totalChunks));
           if (outgoingFilesRef.current.get(transferId) !== transfer) return;
-          if (!isDirectConnection(fileConn)) { fail("Direct connection configuration rejected"); return; }
+          if (!isRelayConnection(fileConn)) { fail("TURN relay check failed"); return; }
           fileConn.send({ type: "file_chunk", transferId, index, iv, ciphertext });
           if (!fileConn.open) return;
           armFileTimeout(transfer, timeout);
@@ -313,7 +313,7 @@ export default function SecureChat({ user, onRename } = {}) {
         }
         await waitForWritableBuffer(fileConn.dataChannel);
         if (outgoingFilesRef.current.get(transferId) !== transfer) return;
-        if (!isDirectConnection(fileConn)) { fail("Direct connection configuration rejected"); return; }
+        if (!isRelayConnection(fileConn)) { fail("TURN relay check failed"); return; }
         fileConn.send({ type: "file_end", transferId });
         if (!fileConn.open) return;
         transfer.sent = true;
@@ -346,7 +346,7 @@ export default function SecureChat({ user, onRename } = {}) {
     const timeout = () => fail("Transfer timed out");
     fileConn.on("open", () => {
       if (!isActive()) return;
-      if (!isDirectConnection(fileConn)) return fail("Direct connection configuration rejected");
+      if (!isRelayConnection(fileConn)) return fail("TURN relay check failed");
       armFileTimeout(transfer, timeout);
     });
     fileConn.on("close", () => {
@@ -370,7 +370,7 @@ export default function SecureChat({ user, onRename } = {}) {
       }
       transfer.writeQueue = transfer.writeQueue.then(async () => {
         if (!isActive()) return;
-        if (!isDirectConnection(fileConn)) throw new Error("Direct connection configuration rejected");
+        if (!isRelayConnection(fileConn)) throw new Error("TURN relay check failed");
         if (packet.type === "file_chunk") {
           const plaintext = await decryptFileChunk(
             transfer.key,
@@ -471,7 +471,7 @@ export default function SecureChat({ user, onRename } = {}) {
     const state = sessionRef.current;
     const conn = connRef.current;
     const isCurrent = () => sessionRef.current === state && connRef.current === conn;
-    const isActive = () => isCurrent() && !!conn?.open && isDirectConnection(conn) && trustRef.current === "verified" && statusRef.current === "secure";
+    const isActive = () => isCurrent() && !!conn?.open && isRelayConnection(conn) && trustRef.current === "verified" && statusRef.current === "secure";
     return receiveSessionEnvelope(state, isActive, pkt, (envelope) => {
       setRatchetEpoch(state.ratchet.ratchetCount);
       handleInboundEnvelope(envelope);
@@ -536,8 +536,8 @@ export default function SecureChat({ user, onRename } = {}) {
 
     conn.on("data", async (pkt) => {
       if (!isActive()) return;
-      if (!isDirectConnection(conn)) {
-        cleanupAndReset(conn, "Direct connection configuration rejected");
+      if (!isRelayConnection(conn)) {
+        cleanupAndReset(conn, "TURN relay check failed");
         return;
       }
       try {
@@ -658,8 +658,8 @@ export default function SecureChat({ user, onRename } = {}) {
     try {
       await ready;
       if (isActive() && initiator) {
-        if (!isDirectConnection(conn)) {
-          cleanupAndReset(conn, "Direct connection configuration rejected");
+        if (!isRelayConnection(conn)) {
+          cleanupAndReset(conn, "TURN relay check failed");
           return;
         }
         const hello = await prepareHandshake(conn, state);
@@ -691,7 +691,7 @@ export default function SecureChat({ user, onRename } = {}) {
   useEffect(() => {
     let peerInst = null;
     let cancelled = false;
-    let routingId;
+    const controller = new AbortController();
 
     const clearPeer = () => {
       const oldPeer = peerInst;
@@ -702,12 +702,12 @@ export default function SecureChat({ user, onRename } = {}) {
       setMyId("");
     };
 
-    function initPeer(id, temporary = false) {
+    function initPeer(id, relay, temporary = false) {
       if (cancelled) return;
       let peer;
       try {
-        // Use explicit STUN-only ICE for every initialization, no implicit TURN.
         peer = new SignalingPeer(id, {
+          relay,
           available: () => !cancelled && statusRef.current === "disconnected" &&
             !connRef.current && !pendingConnRef.current,
           fileAccepted,
@@ -715,12 +715,18 @@ export default function SecureChat({ user, onRename } = {}) {
         });
       } catch {
         clearPeer();
-        setPeerNotice("Signaling initialization failed. Reload to retry.");
+        setPeerNotice("Could not start relay or signaling. Reload to retry.");
         return;
       }
       peerInst = peer;
       peerRef.current = peer;
       const current = () => !cancelled && peerInst === peer;
+      peer.on("relay-expired", () => {
+        if (!current()) return;
+        cleanupAndReset(null, "TURN credentials expired");
+        clearPeer();
+        setPeerNotice("Could not renew the TURN relay. Reload to reconnect.");
+      });
       peer.on("open", (id) => {
         if (!current()) return;
         myIdRef.current = id;
@@ -731,17 +737,16 @@ export default function SecureChat({ user, onRename } = {}) {
         if (!current()) return;
         if (err?.type === "unavailable-id" && !myIdRef.current && !temporary) {
           // Random unrelated temporary address; never derive from the stable ID.
-          routingId = createRoutingId();
           peerInst = null;
           peerRef.current = null;
           peer.destroy();
           setPeerNotice("Temporary connection ID for this tab. Share a new invite.");
-          initPeer(routingId, true);
+          initPeer(createRoutingId(), relay, true);
           return;
         }
         if (err?.type === "peer-unavailable" && statusRef.current === "connecting") {
           cleanupAndReset(null, "Peer unavailable");
-          setPeerNotice("The contact is not reachable. Check their invite and network; direct connections may be blocked.");
+          setPeerNotice("The contact is unreachable. Check their invite and ask them to come online.");
           return;
         }
         if (!myIdRef.current) {
@@ -776,15 +781,21 @@ export default function SecureChat({ user, onRename } = {}) {
         const fp = await fingerprint(identityRef.current.publicKeyRaw);
         if (cancelled) return;
         setRawMyFingerprint(fp);
-        routingId = getRoutingId();
-        initPeer(routingId);
       } catch {
-        if (!cancelled) setPeerNotice("Could not initialize private identity or signaling.");
+        if (!cancelled) setPeerNotice("Could not initialize private identity.");
+        return;
+      }
+      try {
+        const relay = await loadRelay(controller.signal);
+        if (!cancelled) initPeer(getRoutingId(), relay);
+      } catch {
+        if (!cancelled) setPeerNotice("TURN relay unavailable. Check the server configuration or network and reload.");
       }
     })();
 
     return () => {
       cancelled = true;
+      controller.abort();
       if (peerInst && peerRef.current === peerInst) {
         cleanupAndReset(null, "Peer closed");
         peerRef.current = null;

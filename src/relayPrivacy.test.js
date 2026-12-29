@@ -1,30 +1,57 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createDirectPeerOptions, isDirectConnection, getRoutingId, createRoutingId } from "./peerConfig.js";
+import { createRelayConfig, isRelayConnection, getRoutingId, createRoutingId, loadRelay } from "./peerConfig.js";
+import { TURN_TTL_SECONDS } from "./relayPolicy.js";
 
-test("direct ICE options explicitly use STUN only, with secure signaling and no issuer", () => {
-  const options = createDirectPeerOptions();
-  assert.equal(options.secure, true);
-  assert.equal(options.config.iceTransportPolicy, "all");
-  assert.deepEqual(options.config.iceServers, [{ urls: "stun:stun.l.google.com:19302" }]);
-  options.config.iceServers.push({ urls: "turn:unexpected.example:3478" });
-  assert.equal(createDirectPeerOptions().config.iceServers.length, 1);
+const relay = {
+  urls: ["turn:turn.cloudflare.com:3478?transport=udp", "turns:turn.cloudflare.com:443?transport=tcp"],
+  username: "opaque-user", credential: "temporary", expiresAt: Date.now() + TURN_TTL_SECONDS * 1000,
+};
+
+test("browser requests temporary credentials only from the same origin and fails closed", async t => {
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json(relay));
+  assert.deepEqual(await loadRelay(), relay);
+  const [url, options] = fetch.mock.calls[0].arguments;
+  assert.equal(url, "/api/turn-credentials");
+  assert.equal(options.method, "POST");
+  assert.equal(options.mode, "same-origin");
+  assert.equal(options.redirect, "error");
+  assert.equal(options.cache, "no-store");
+  assert.equal(options.credentials, "omit");
+  fetch.mock.mockImplementation(async () => new Response(null, { status: 503 }));
+  await assert.rejects(loadRelay(), /unavailable/);
 });
 
-test("connection guard rejects TURN, unknown STUN, relay policy and malformed configuration", () => {
-  const config = createDirectPeerOptions().config;
-  const connection = value => ({peerConnection: {getConfiguration: () => value}});
-  assert.equal(isDirectConnection(connection(config)), true);
-  assert.equal(isDirectConnection(connection({...config, iceServers: [{urls: [config.iceServers[0].urls]}]})), true);
+test("only approved Cloudflare relay credentials with a bounded lifetime are usable", () => {
+  const config = createRelayConfig(relay);
+  assert.equal(config.iceTransportPolicy, "relay");
+  assert.deepEqual(config.iceServers, [{ urls: relay.urls, username: relay.username, credential: relay.credential }]);
   for (const bad of [
-    {...config, iceTransportPolicy:"relay"},
+    { username: "" }, { credential: null }, { urls: [] }, { urls: ["stun:stun.cloudflare.com:3478"] },
+    { urls: [...relay.urls, "turns:turn.cloudflare.com.evil.test:443?transport=tcp"] },
+    { expiresAt: Date.now() + 1000 }, { expiresAt: Date.now() + 86400_000 }, { expiresAt: null },
+  ]) assert.throws(() => createRelayConfig({ ...relay, ...bad }));
+  assert.throws(() => createRelayConfig());
+});
+
+test("connection guard checks configuration and the selected local candidate when available", () => {
+  const config = createRelayConfig(relay);
+  const connection = (value, type) => ({ peerConnection: {
+    getConfiguration: () => value,
+    sctp: type && { transport: { iceTransport: { getSelectedCandidatePair: () => ({ local: { type } }) } } },
+  } });
+  assert.equal(isRelayConnection(connection(config)), true);
+  assert.equal(isRelayConnection(connection(config, "relay")), true);
+  assert.equal(isRelayConnection(connection(config, "host")), false);
+  assert.equal(isRelayConnection(connection(config, "srflx")), false);
+  for (const bad of [
+    {...config, iceTransportPolicy:"all"},
     {...config, iceServers:[]},
     {...config, iceServers:[...config.iceServers, {urls:"turn:unexpected.example:3478"}]},
     {...config, iceServers:[{urls:"stun:unexpected.example:3478"}]},
-    {...config, iceServers:[{...config.iceServers[0], username:"unexpected"}]},
     null,
-  ]) assert.equal(isDirectConnection(connection(bad)), false);
-  assert.equal(isDirectConnection({}), false);
+  ]) assert.equal(isRelayConnection(connection(bad)), false);
+  assert.equal(isRelayConnection({}), false);
 });
 
 test("stable routing address is random and independent of local profile ID", () => {

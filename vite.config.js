@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { defineConfig } from "vite";
+import { defineConfig, loadEnv } from "vite";
+import { createTurnHandler } from "./server/turnCredentials.js";
 import react from "@vitejs/plugin-react";
 import vercel from "./vercel.json";
 
@@ -23,8 +24,17 @@ const strictCsp = {
   },
 };
 
+function serveTurnCredentials({ config, middlewares }) {
+  const env = loadEnv(config.mode, config.envDir, "TURN_");
+  middlewares.use("/api/turn-credentials", createTurnHandler(env));
+}
+
 export default defineConfig({
-  plugins: [react(), strictCsp],
+  plugins: [react(), strictCsp, {
+    name: "turn-credentials",
+    configureServer: serveTurnCredentials,
+    configurePreviewServer: serveTurnCredentials,
+  }],
   build: {
     rollupOptions: { output: { entryFileNames: "assets/app.js" } },
   },

@@ -3,6 +3,11 @@ import assert from "node:assert/strict";
 import * as PeerJS from "peerjs";
 import { SignalingPeer } from "./signaling.js";
 
+const relay = () => ({
+  urls: ["turns:turn.cloudflare.com:443?transport=tcp"],
+  username: "temporary", credential: "password", expiresAt: Date.now() + 3600_000,
+});
+
 const offer = (src = "pl-bob", fields = {}) => ({
   type: "OFFER", src,
   payload: {
@@ -34,13 +39,17 @@ function setup(t, options = {}) {
     constructor(sdp) { Object.assign(this, sdp); }
   };
   globalThis.RTCPeerConnection = class {
-    constructor() { allocations.push(this); }
+    constructor(config) { this.config = config; allocations.push(this); }
+    setConfiguration(config) { this.config = config; }
+    createDataChannel() { return { addEventListener() {}, close() {} }; }
+    createOffer() { return new Promise(() => {}); }
     setRemoteDescription(sdp) { this.remote = sdp; return new Promise(() => {}); }
     addIceCandidate() { this.candidates = (this.candidates ?? 0) + 1; }
     close() {}
   };
   let request;
   const peer = new SignalingPeer("pl-alice", {
+    relay: relay(),
     available: () => true,
     fileAccepted: () => false,
     showRequest: value => { request = value; },
@@ -71,6 +80,7 @@ test("chat approval gates negotiation, limits ICE and drops redundant signaling 
   peer.respond(request(), true);
   assert.equal(request(), null);
   assert.equal(allocations.length, 1);
+  assert.equal(allocations[0].config.iceTransportPolicy, "relay");
   assert.equal(allocations[0].candidates, 32);
   const conn = peer.getConnection("pl-bob", "dc_test");
   assert.equal(conn.metadata, undefined);
@@ -138,5 +148,34 @@ test("file offers require matching prior approval and bypass the chat prompt", t
   assert.equal(allocations.length, 0);
   receive(offer("pl-bob", { label: "file:" + id }));
   assert.equal(allocations.length, 1);
+  assert.equal(allocations[0].config.iceTransportPolicy, "relay");
   assert.equal(request(), undefined);
+});
+
+test("credential renewal covers active channels and future PeerJS connections", async t => {
+  const { peer, allocations } = setup(t);
+  peer.connect("pl-bob", { reliable: true });
+  const fresh = { ...relay(), username: "renewed" };
+  t.mock.method(globalThis, "fetch", async () => Response.json(fresh));
+  clearTimeout(peer.refreshTimer);
+  await peer.refreshRelay();
+  peer.connect("pl-bob", { label: "file:" + "a".repeat(24), reliable: true });
+  assert.equal(allocations.length, 2);
+  for (const pc of allocations) {
+    assert.equal(pc.config.iceTransportPolicy, "relay");
+    assert.equal(pc.config.iceServers[0].username, "renewed");
+  }
+});
+
+test("expired credentials block incoming and outgoing negotiations and close on renewal failure", async t => {
+  const { peer, receive, request, allocations } = setup(t);
+  receive(offer());
+  peer.relayExpiresAt = Date.now() - 1;
+  peer.respond(request(), true);
+  assert.equal(peer.connect("pl-bob"), null);
+  assert.equal(allocations.length, 0);
+  t.mock.method(globalThis, "fetch", async () => new Response(null, { status: 503 }));
+  await peer.refreshRelay();
+  assert.equal(peer.destroyed, true);
+  assert.equal(peer.relayController.signal.aborted, true);
 });

@@ -1,5 +1,6 @@
 import * as PeerJS from "peerjs";
-import { createDirectPeerOptions } from "./peerConfig.js";
+import { createRelayConfig, loadRelay } from "./peerConfig.js";
+import { TURN_REFRESH_MARGIN_MS } from "./relayPolicy.js";
 import { LimitedConnection, createRateLimit } from "./peerTransport.js";
 import { validTransferId } from "./fileTransfer.js";
 
@@ -39,9 +40,13 @@ export class SignalingPeer extends Peer {
   allowFile = createRateLimit(8, 1);
   allowDial = createRateLimit(4, 0.2);
 
-  constructor(id, { available, fileAccepted, showRequest }) {
+  relayController = new AbortController();
+
+  constructor(id, { relay, available, fileAccepted, showRequest }) {
     super(id, {
-      ...createDirectPeerOptions(),
+      secure: true,
+      debug: 0,
+      config: createRelayConfig(relay),
       token: crypto.randomUUID(),
       referrerPolicy: "no-referrer",
       serializers: { binary: LimitedConnection, default: LimitedConnection },
@@ -49,12 +54,50 @@ export class SignalingPeer extends Peer {
     this.available = available;
     this.fileAccepted = fileAccepted;
     this.showRequest = showRequest;
+    this.scheduleRefresh(relay.expiresAt);
     this.on("disconnected", () => this.clearRequest());
     this.on("close", () => {
+      clearTimeout(this.refreshTimer);
+      this.relayController.abort();
       this.clearRequest();
       for (const timer of this.cooldowns.values()) clearTimeout(timer);
       this.cooldowns.clear();
     });
+  }
+
+  scheduleRefresh(expiresAt) {
+    this.relayExpiresAt = expiresAt;
+    this.refreshTimer = setTimeout(() => this.refreshRelay(), expiresAt - Date.now() - TURN_REFRESH_MARGIN_MS);
+  }
+
+  async refreshRelay() {
+    try {
+      const relay = await loadRelay(this.relayController.signal);
+      if (this.destroyed) return;
+      const config = createRelayConfig(relay);
+      // PeerJS reads options.config for each new chat or file connection.
+      this.options.config = config;
+      for (const connections of this._connections.values()) {
+        for (const { peerConnection: pc } of connections) {
+          if (pc && pc.signalingState !== "closed") pc.setConfiguration(config);
+        }
+      }
+      this.scheduleRefresh(relay.expiresAt);
+    } catch {
+      if (this.destroyed) return;
+      const remaining = this.relayExpiresAt - Date.now();
+      if (remaining > 0) {
+        this.refreshTimer = setTimeout(() => this.refreshRelay(), Math.min(30_000, remaining));
+      } else {
+        this.emit("relay-expired");
+        this.destroy();
+      }
+    }
+  }
+
+  connect(id, options) {
+    if (Date.now() >= this.relayExpiresAt) return null;
+    return super.connect(id, options);
   }
 
   clearRequest() {
@@ -76,6 +119,7 @@ export class SignalingPeer extends Peer {
   }
 
   startOffer(offer) {
+    if (Date.now() >= this.relayExpiresAt) return;
     super._handleMessage(offer);
     // The negotiator has copied this into RTCSessionDescription. PeerJS also
     // keeps the original payload on the connection for its entire lifetime.

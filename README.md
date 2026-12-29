@@ -2,7 +2,7 @@
 
 **Peer-to-peer encrypted messaging for two people.**
 
-PrivateLink is a browser-based research and portfolio project exploring real-time communication, applied cryptography and privacy-aware application design. It connects two online peers through direct WebRTC (STUN-only), encrypts chat messages at the application layer, and avoids a centralized message history database.
+PrivateLink is a browser-based research and portfolio project exploring real-time communication, applied cryptography and privacy-aware application design. It connects two online peers through WebRTC using Cloudflare TURN relays, encrypts chat messages at the application layer, and avoids a centralized message history database.
 
 > **Status: Experimental security prototype (not production-ready).**
 > PrivateLink is not an independently audited messenger. Do not use it for confidential, regulated or safety-critical communications. Its custom cryptographic protocol and deployment require further security hardening.
@@ -34,22 +34,24 @@ flowchart LR
     S["PeerJS signaling"]
     A <-->|"Connection setup"| S
     B <-->|"Connection setup"| S
-    A <-->|"Encrypted direct traffic"| B
+    T["Cloudflare TURN"]
+    A <-->|"Encrypted traffic"| T
+    B <-->|"Encrypted traffic"| T
 ```
 
-1. Each browser creates or loads its local identity key pair.
+1. Each browser creates or loads its local identity key pair and requests temporary relay credentials from the app server.
 2. The receiver accepts an incoming connection request before PrivateLink starts WebRTC on their device.
 3. The peers exchange signed ephemeral session keys and check handshake freshness. A new or changed key must match a fingerprint obtained independently before the session unlocks. Previously verified pins can authenticate reconnects.
 4. Both signed handshakes bind fresh ECDH material to the complete session transcript and require role-bound HMAC key confirmation before trust unlocks. The experimental ratchet authenticates the session context and packet header with AES-GCM. Both peers must use the v2 client; no downgrade to v1 is permitted.
 5. Chat and file-control messages use bounded session queues. The ratchet commits state only after successful authenticated processing; transport or authentication failure closes the session and requires a fresh handshake. Accepted files transfer over a separate channel in encrypted 16 KiB chunks, with integrity checks and a stream-to-disk option where the browser supports it.
 6. On disconnect, the app clears active session state and the displayed conversation.
 
-The hosted PeerJS signaling service and Google STUN service are still infrastructure and can observe connection metadata. In direct mode, peers may learn each other’s IP addresses. Message encryption does not hide network addresses. A peer routing ID is not proof of identity.
+Both browsers use relay-only ICE for chat and file transfers. This keeps local host and server-reflexive candidates out of the exchange. The app host, PeerJS signaling service and Cloudflare can observe network metadata including client IP addresses. A peer routing ID is not proof of identity.
 
 ## Technology
 
 - **Frontend:** React, Vite, Tailwind CSS, Lucide icons
-- **Transport:** PeerJS, WebRTC with explicit STUN-only ICE
+- **Transport:** PeerJS, WebRTC with relay-only ICE and Cloudflare Realtime TURN
 - **Cryptography:** Browser Web Crypto API (ECDSA, ECDH, HKDF, HMAC, AES-GCM)
 - **Local identity and contacts:** IndexedDB and localStorage
 - **Quality checks:** Node.js test runner, ESLint, GitHub Actions, npm dependency audit
@@ -62,23 +64,29 @@ Use Node.js 22 (22.12 or newer) and npm.
 git clone https://github.com/Rohan1510/privatelink.git
 cd privatelink
 npm ci
+# Configure TURN as described below before starting Vite.
 npm run dev
 ```
 
 Open the development URL shown by Vite in two separate browser profiles. For testing across devices, use a trusted HTTPS development deployment; Web Crypto requires a secure context.
 
 1. Copy the connection ID or share an invite.
-2. Connect to the other peer. Ask them to choose **Accept connection** within 30 seconds. Accept only requests you expect, as the direct connection can expose your IP address.
+2. Connect to the other peer. Ask them to choose **Accept connection** within 30 seconds. Accept only requests you expect.
 3. Each peer copies their own displayed fingerprint and shares it in person or through a separate, already trusted channel. Paste the complete fingerprint received from your contact into the verification field. Chat stays locked if it does not match. The presented remote fingerprint is hidden until verified. Existing pins from older versions require one-time re-verification.
 4. Exchange test messages or explicitly accept a non-sensitive file.
 
 Invites are encoded contact cards, not encrypted secrets or identity proofs. Avoid sharing them publicly if they contain information you want to keep private.
 
-### Temporary STUN-only deployment (no TURN required)
+### Cloudflare TURN setup
 
-Every PeerJS instance uses explicit STUN-only ICE options and secure signaling. No TURN credentials, endpoint or account are required; the existing Vercel frontend can deploy without TURN environment variables. There is no implicit fallback to PeerJS's default TURN servers.
+1. In Cloudflare Realtime → TURN Server, create a [TURN key](https://developers.cloudflare.com/realtime/turn/generate-credentials/). Save its ID as `TURN_KEY_ID` and its matching secret as `TURN_KEY_API_TOKEN`. Keep both on the server and avoid the `VITE_` prefix.
+2. For local development, fill in those variables in a gitignored `.env.local` or `.env` using `.env.example` as the template. Restart Vite after edits. Both `npm run dev` and `npm run preview` serve the API on the app origin.
+3. On Vercel, add both server variables to each target environment and redeploy the project with `api/turn-credentials.js`. A static copy of `dist/` alone cannot issue credentials.
+4. Verify the deployment in two browser profiles. In Chrome, open `chrome://webrtc-internals` before connecting, then send a message and a small file. Check that the selected candidate pair for each data channel shows `relay` on both sides.
 
-**Privacy and availability limitation:** peers may see each other’s IP addresses, and connections may fail on restrictive NATs, firewalls or mobile networks. The app warns users in the interface. This mode is for a non-sensitive demo, not an anonymous or production-grade messenger. Restore relay-only mode with short-lived credentials and verified infrastructure before claiming IP privacy.
+The browser sends a same-origin POST to `/api/turn-credentials`. The endpoint requests one-hour credentials, discards STUN entries and returns only approved TURN URLs, temporary credentials and expiry with caching disabled. The client starts renewing five minutes before expiry and updates active and future connections. If renewal continues to fail, the app closes the session at expiry. There is no direct fallback. If startup fails, check the endpoint status and server variables, then reload.
+
+**Deployment limits.** This account-free demo issues credentials to visitors. Origin checks and a limit of 10 requests per IP per minute per running server instance cannot prevent automated use across instances. Configure shared edge rate limits and usage alerts before public deployment. Monitor [Cloudflare TURN usage and pricing](https://developers.cloudflare.com/realtime/turn/), especially for large files.
 
 Only routing IDs appear in new invite links. They are independent random signaling addresses, not proof of identity. Upgraded clients receive new addresses and must share new links and verify again. Local contact aliases are not transmitted. Legacy invite metadata is discarded on import and old local contact records are minimized when loaded. Fonts use local/system fallbacks without third-party fetches.
 
@@ -110,7 +118,7 @@ The application implements security mechanisms rather than making an audited sec
 | --- | --- |
 | Peer authentication | Independent fingerprint entry and explicit changed-key re-verification now gate chat. Invites do not confer trust. Contact blocking and signaling authorization remain separate release gates. |
 | Encryption and session integrity | v2 adds signed transcript binding, role-bound key confirmation, transactional ratchet state, bounded queues, and tests for handshake, reconnect, concurrency, and failure paths. Independent cryptographic review or replacement and real two-browser integration testing remain release requirements. Forward secrecy is a design goal, not a validated guarantee. |
-| Network and metadata privacy | STUN-only demo mode exposes peer IP addresses and may fail on restrictive networks. Routing-only invites remain. Restore mandatory relay-only transport, runtime credentials, rate limits and quotas before a privacy-focused release; verify actual selected ICE candidates. |
+| Network and metadata privacy | Relay-only ICE, runtime credentials and per-instance issuance limits are implemented. Validate selected candidates on target networks and enforce deployment-wide abuse controls and quotas. |
 | Device and browser security | Harden persistent identity-key handling, enforce a strict CSP with response headers and review the browser and dependency supply chain. |
 | File handling | File transfers now check acceptance, peer association and transfer tokens; cancellation and connection timeouts are implemented. Validate resource limits, malformed packets and failure paths before enabling for sensitive use. |
 | Post-quantum protection | No hybrid PQ key exchange or post-quantum ratchet is currently implemented. Evaluate according to the threat model. |
@@ -125,6 +133,8 @@ The UI and browser are part of the trust boundary: a compromised endpoint, malic
 ```text
 privatelink/
 ├── .github/workflows/ci.yml    # Build and quality checks
+├── api/turn-credentials.js     # Vercel function
+├── server/turnCredentials.js   # Cloudflare credential issuer
 ├── public/
 ├── src/
 │   ├── App.jsx                 # Application entry UI
@@ -134,7 +144,9 @@ privatelink/
 │   ├── handshake.js             # Versioned signed handshake and transcript KDF
 │   ├── ratchet.js               # Experimental message-key ratchet
 │   ├── sessionTransport.js       # Bounded connection-bound packet queue
-│   ├── peerConfig.js            # Explicit STUN-only ICE configuration
+│   ├── peerConfig.js            # Relay-only ICE configuration and checks
+│   ├── relayPolicy.js           # Allowed relay URLs and credential lifetime
+│   ├── signaling.js             # PeerJS admission and credential renewal
 │   ├── fileTransfer.js          # Encrypted file chunks and buffering
 │   ├── localUser.js             # Device-local profile
 │   ├── friendsStore.js          # Contacts and invitations
